@@ -1,0 +1,4197 @@
+/*
+ * Fleet hub core — single-threaded epoll HTTP/1.1 + TLS 1.3 server with the
+ * in-memory fleet registry, HMAC-authenticated heartbeat ingestion,
+ * command-queue piggyback, login/session/rate-limit, SSE telemetry stream,
+ * and the fleet snapshot API (HOOXPU-FLEET-PLAN.md Sprints 1-2).
+ *
+ * TLS integration model: non-blocking OpenSSL 3.5 with memory BIOs driven
+ * by the epoll loop — no threads, no blocking. When TLS is active, every
+ * accepted connection is first-byte MSG_PEEK'd: byte 0x16 starts a
+ * TLS handshake, anything that parses as plain HTTP gets a 301 to the
+ * https:// equivalent (plan §1.2), anything else is dropped.
+ *
+ * Hardening:
+ *   - headers capped at 8 KB (431), bodies at 64 KB (413)
+ *   - every route enforces the zero-auth private-source filter (§2.2),
+ *     honoring X-Forwarded-For when --trust-proxy is set
+ *   - heartbeats: HMAC(K_worker) verify BEFORE JSON parse (§1.7), then the
+ *     mono_seq replay window; responses piggyback pending signed commands
+ *   - login: 5 failures/min per source IP -> 429; session cookies are
+ *     HttpOnly + SameSite=Strict, 24 h expiry, 64-slot table
+ *   - idle connections (30 s) reaped; fd table bounded (MAX_FDS)
+ *   - no per-request logging, no allocation outside request scope
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include "fleet_hub.h"
+#include "fleet_proto.h"
+#include "fleet_coins.h" /* generated coin table (Sprint 3.5 §2.4) */
+
+/* Software version reported in /api/v1/fleet: the standalone hub build id
+ * (HUB_BUILD_ID) or, when fleet_hub.c is linked into hooXpu, its build id. */
+#ifdef HUB_BUILD_ID
+#define FL_HUB_VERSION HUB_BUILD_ID
+#elif defined(FATBIN_BUILD_ID)
+#define FL_HUB_VERSION FATBIN_BUILD_ID
+#else
+#define FL_HUB_VERSION "dev"
+#endif
+
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_CONNS   256
+#define MAX_FDS     1024
+#define IN_CAP      16384u /* per-conn inline buffer: headers + small body */
+#define HDR_MAX     8192u  /* header block cap */
+#define BODY_MAX    65536u /* matches fleet_proto FLEET_MAX_JSON */
+#define PATH_MAX_  256
+#define AUTH_MAX    192
+#define HOST_MAX    128
+#define COOKIE_MAX  512
+#define XFF_MAX      64
+#define IDLE_MS     30000u
+#define TICK_MS     250
+#define CMDQ_CAP    FLEET_HUB_CMDQ_PER_NODE
+
+#define SESSION_CAP     64
+#define SESSION_TTL_MS  (24ull * 3600ull * 1000ull)
+#define ADMIN_IDLE_TTL_MS (30ull * 60ull * 1000ull)
+#define RL_CAP          128
+#define RL_WINDOW_MS    60000u
+#define RL_MAX_FAILS    5u
+
+#define CT_JSON "application/json; charset=utf-8"
+#define CT_HTML "text/html; charset=utf-8"
+#define CT_ICON "image/x-icon"
+#define CT_PNG  "image/png"
+
+#define ERR400 "{\"error\":\"bad_request\"}"
+#define ERR401 "{\"error\":\"unauthorized\"}"
+#define ERR403 "{\"error\":\"forbidden\"}"
+#define ERR404 "{\"error\":\"not_found\"}"
+#define ERR405 "{\"error\":\"method_not_allowed\"}"
+#define ERR413 "{\"error\":\"payload_too_large\"}"
+#define ERR429 "{\"error\":\"rate_limited\"}"
+#define ERR431 "{\"error\":\"headers_too_large\"}"
+#define ERR501 "{\"error\":\"not_implemented\"}"
+#define ERR500 "{\"error\":\"internal\"}"
+#define ERR_BAD_TOKEN "{\"error\":\"bad_token\"}"
+#define ERR_ADMIN_LOCKED "{\"error\":\"admin_locked\"}"
+
+#define NOT_FOUND ((size_t)-1)
+
+#include "fleet_web_ui.h"
+
+static const char REDIRECT_BODY[] =
+    "<!doctype html><html><head><meta charset=\"utf-8\">"
+    "<title>301 Moved</title></head>"
+    "<body><p>This endpoint speaks TLS. Redirecting to HTTPS...</p></body>"
+    "</html>";
+
+typedef enum { M_GET, M_POST, M_HEAD, M_OTHER } method_t;
+typedef enum { C_READ, C_WRITE, C_SSE } cstate_t;
+
+/* Flight sheet (Sprint 3.5, plan §2.4): a named mining preset. Stored
+ * hub-side; applying one resolves it into a closed-schema set_flight
+ * command carrying the FULL fields so the rig never depends on hub
+ * availability at switch time beyond queue delivery. */
+typedef struct {
+    char name[FLEET_NAME_MAX];
+    char algo[FLEET_NAME_MAX]; /* canonical coin tag (fleet_coins.h)   */
+    char url[FLEET_STR_MAX];
+    char user[FLEET_STR_MAX];
+    char pass[FLEET_STR_MAX];
+    /* Extended layout: optional second GPU coin (core primary first),
+     * optional independent CPU coin, or a CPU-only primary. Absent
+     * optional roles are zero-length strings; cpu_only defaults false. */
+    bool cpu_only;
+    bool cpu_explicit; /* "cpu" key present (object or explicit off/null) */
+    char dual_algo[FLEET_NAME_MAX];
+    char dual_url[FLEET_STR_MAX];
+    char dual_user[FLEET_STR_MAX];
+    char dual_pass[FLEET_STR_MAX];
+    char cpu_algo[FLEET_NAME_MAX];
+    char cpu_url[FLEET_STR_MAX];
+    char cpu_user[FLEET_STR_MAX];
+    char cpu_pass[FLEET_STR_MAX];
+} flight_sheet_t;
+
+
+static bool jreq_str(yyjson_val *o, const char *k, char *dst, size_t cap);
+
+/* Parses one role object {algo,url,user,pass?} into the given arrays. */
+static bool flight_role_fields_json(yyjson_val *o,
+                                    char *algo, size_t algo_cap,
+                                    char *url, size_t url_cap,
+                                    char *user, size_t user_cap,
+                                    char *pass, size_t pass_cap)
+{
+    if (!yyjson_is_obj(o)) return false;
+    if (!jreq_str(o, "algo", algo, algo_cap) ||
+        !jreq_str(o, "url", url, url_cap) ||
+        !jreq_str(o, "user", user, user_cap))
+        return false;
+    if (!algo[0] || !url[0] || !user[0]) return false;
+    yyjson_val *pv = yyjson_obj_get(o, "pass");
+    if (pv) {
+        if (!yyjson_is_str(pv)) return false;
+        size_t l = yyjson_get_len(pv);
+        if (l >= pass_cap) return false;
+        memcpy(pass, yyjson_get_str(pv), l);
+        pass[l] = '\0';
+    }
+    return true;
+}
+
+/* Parses an optional nested role object. Absent/null => *present = false. */
+static bool flight_role_from_json(yyjson_val *root, const char *key,
+                                  char *algo, size_t algo_cap,
+                                  char *url, size_t url_cap,
+                                  char *user, size_t user_cap,
+                                  char *pass, size_t pass_cap,
+                                  bool *present)
+{
+    *present = true;
+    yyjson_val *o = yyjson_obj_get(root, key);
+    if (!o || yyjson_is_null(o)) {
+        *present = false;
+        return true;
+    }
+    return flight_role_fields_json(o, algo, algo_cap, url, url_cap, user,
+                                   user_cap, pass, pass_cap);
+}
+
+/* The CPU key is tri-state: absent = keep the rig's previous CPU setup
+ * (legacy sheets); null/false = explicitly CPU off; object = CPU coin. */
+static bool flight_cpu_from_json(yyjson_val *root, flight_sheet_t *s)
+{
+    yyjson_val *o = yyjson_obj_get(root, "cpu");
+    if (!o) {
+        s->cpu_explicit = false;
+        return true;
+    }
+    s->cpu_explicit = true;
+    if (yyjson_is_null(o) || yyjson_is_false(o)) return true;
+    return flight_role_fields_json(o, s->cpu_algo, sizeof s->cpu_algo,
+                                   s->cpu_url, sizeof s->cpu_url,
+                                   s->cpu_user, sizeof s->cpu_user,
+                                   s->cpu_pass, sizeof s->cpu_pass);
+}
+
+/* Validates a sheet against the generated coin/pair tables, normalizing a
+ * reversed dual pair so the core coin is always primary and the memory
+ * coin is the dual secondary. Returns NULL when valid, else a short error
+ * tag for the API/load log. */
+static const char *flight_check_sheet(flight_sheet_t *s)
+{
+    const fleet_coin_t *pc = fleet_coin_find(s->algo);
+    if (!pc) return "unknown_algo";
+    bool has_dual = s->dual_algo[0] != '\0';
+    bool has_cpu = s->cpu_algo[0] != '\0';
+    if (s->cpu_only) {
+        if (has_dual || has_cpu || s->cpu_explicit) return "invalid_combo";
+        if (!pc->cpu) return "invalid_cpu";
+        return NULL;
+    }
+    if (!pc->gpu) return "invalid_combo";
+    if (has_dual) {
+        const fleet_coin_t *dc = fleet_coin_find(s->dual_algo);
+        if (!dc) return "unknown_algo";
+        if (!dc->gpu) return "invalid_dual";
+        bool swap = false;
+        if (!fleet_coin_pair_order(s->algo, s->dual_algo, &swap))
+            return "invalid_dual";
+        if (swap) {
+            char ta[FLEET_NAME_MAX], tu[FLEET_STR_MAX];
+            char tw[FLEET_STR_MAX], tp[FLEET_STR_MAX];
+            memcpy(ta, s->algo, sizeof ta);
+            memcpy(tu, s->url, sizeof tu);
+            memcpy(tw, s->user, sizeof tw);
+            memcpy(tp, s->pass, sizeof tp);
+            memcpy(s->algo, s->dual_algo, sizeof ta);
+            memcpy(s->url, s->dual_url, sizeof tu);
+            memcpy(s->user, s->dual_user, sizeof tw);
+            memcpy(s->pass, s->dual_pass, sizeof tp);
+            memcpy(s->dual_algo, ta, sizeof ta);
+            memcpy(s->dual_url, tu, sizeof tu);
+            memcpy(s->dual_user, tw, sizeof tw);
+            memcpy(s->dual_pass, tp, sizeof tp);
+            pc = fleet_coin_find(s->algo);
+            dc = fleet_coin_find(s->dual_algo);
+            if (!pc || !dc) return "invalid_dual";
+        }
+        if (pc->forces_cpu_off || dc->forces_cpu_off) {
+            if (has_cpu) return "invalid_cpu";
+        }
+    } else if (pc->forces_cpu_off && has_cpu) {
+        return "invalid_cpu";
+    }
+    if (has_cpu) {
+        const fleet_coin_t *cc = fleet_coin_find(s->cpu_algo);
+        if (!cc) return "unknown_algo";
+        if (!cc->cpu) return "invalid_cpu";
+    }
+    return NULL;
+}
+
+/*
+ * Compact per-node queue slot. Deliberately NOT fleet_cmd_t: the wire
+ * struct grew flight strings in Sprint 3.5 (+288 B each) and the queue
+ * is 256 nodes x 32 slots — embedding them inflated resident hub_t by
+ * ~2.4 MB and breached the 15 MB RSS gate. set_flight instead stores
+ * an index into H.resolved[], a snapshot of the sheet taken at ORDER
+ * time (plan §2.4 "full resolved fields", immune to later upserts),
+ * materialized back into a fleet_cmd_t at delivery.
+ */
+typedef struct {
+    uint8_t  type;        /* fleet_cmd_type_t */
+    uint8_t  flight_slot; /* valid iff type == FLEET_CMD_SET_FLIGHT    */
+    int      gpu_id;
+    int      core_lock;
+    int      mem_lock;
+    int      core_off;
+    int      mem_off;
+    int      fan_pct;
+    int      power_limit_w;
+    uint8_t  enable;
+    uint64_t cmd_id;
+    char     url[FLEET_STR_MAX];  /* set_pool (set_flight resolves)    */
+    char     user[FLEET_STR_MAX];
+} qcmd_t;
+
+
+typedef struct {
+    int      fd;
+    bool     in_use;
+    bool     keep_alive;
+    bool     conn_close;
+    bool     te_rejected; /* Transfer-Encoding seen -> 501 */
+    cstate_t state;
+    uint32_t peer;        /* IPv4, host byte order */
+    uint64_t last_ms;
+
+    /* request accumulation */
+    char     in[IN_CAP];
+    size_t   in_len;
+    size_t   hdr_end;
+    bool     headers_done;
+    char    *body_ext;     /* malloc'd only when body doesn't fit inline */
+    size_t   body_ext_len;
+
+    /* parsed request */
+    method_t method;
+    char     path[PATH_MAX_];
+    size_t   cl;
+    bool     have_cl;
+    char     sig[65];     /* X-Fleet-Sig, 64 hex chars */
+    bool     have_sig;
+    char     auth[AUTH_MAX]; /* Authorization: Bearer <token> */
+    bool     have_auth;
+    char     host[HOST_MAX];
+    bool     have_host;
+    char     cookie[COOKIE_MAX];
+    bool     have_cookie;
+    char     xff[XFF_MAX];   /* X-Forwarded-For */
+    bool     have_xff;
+    bool     have_xfp_https; /* X-Forwarded-Proto: https */
+
+    /* TLS (Sprint 2) */
+    bool     is_tls;
+    bool     peeked;      /* first-byte MSG_PEEK decision made */
+    bool     hs_done;
+    bool     redirect_only; /* plain HTTP on the TLS port -> 301 + close */
+    bool     is_sse;
+    SSL     *ssl;
+    BIO     *rbio;
+    BIO     *wbio;
+    char    *cout;        /* pending ciphertext (or raw bytes) to the socket */
+    size_t   cout_len;
+    size_t   cout_sent;
+
+    /* response / pending stream bytes */
+    char    *out;
+    size_t   out_len;
+    size_t   out_sent;
+} conn_t;
+
+typedef struct {
+    bool     used;
+    bool     remembered; /* loaded from state file: offline until next beat */
+    bool     pin_override; /* temporary one-shot set_flight override */
+    uint64_t last_ms;
+    uint64_t beats;
+    uint8_t  prev_status; /* 0 unknown, 1 online, 2 stale, 3 offline */
+    fleet_telemetry_t tele;
+    qcmd_t q[CMDQ_CAP];
+    uint32_t qh; /* ring head (next to deliver) */
+    uint32_t qc; /* ring count */
+} node_slot_t;
+
+typedef struct {
+    bool     used;
+    uint8_t  node_id[FLEET_NODE_ID_LEN];
+    char     key_hex[2 * FLEET_NODE_ID_LEN + 1];
+    char     name[FLEET_NAME_MAX];
+} pin_slot_t;
+
+typedef struct {
+    bool     used;
+    uint8_t  id[32];
+    uint64_t expires_ms;
+    uint64_t last_active_ms;
+    bool     idle_timeout;
+} session_t;
+
+typedef struct {
+    bool     used;
+    uint32_t ip;
+    uint64_t window_ms;
+    unsigned fails;
+} rl_slot_t;
+
+typedef struct {
+    fleet_hub_cfg_t cfg;
+    int      lfd;
+    int      epfd;
+    SSL_CTX *ssl_ctx; /* NULL when TLS off */
+    volatile sig_atomic_t stop;
+    uint64_t stale_ms;
+    uint64_t offline_ms;
+    uint64_t admin_idle_ms;
+    uint64_t now_ms;
+    uint64_t last_hist_ms;
+    uint64_t last_sweep_ms;
+
+    node_slot_t nodes[FLEET_HUB_MAX_NODES];
+    pin_slot_t pins[FLEET_HUB_MAX_NODES];
+
+    fleet_replay_t replay;
+    uint64_t cmd_next; /* monotonic command id, starts at 1 */
+
+    /* set_flight order-time snapshots (ring, qcmd_t.flight_slot) */
+    flight_sheet_t resolved[32];
+    uint32_t resolved_wr;
+
+    /* Persistent hub state (--state-file): flight sheets, pins and
+     * remembered rigs. RAM always; state_dirty marks unsaved changes. */
+    flight_sheet_t flights[FLEET_HUB_FLIGHTS_MAX];
+    uint32_t flight_count;
+    bool state_dirty;
+
+    /* SSE tick aggregates (rebuilt every 2 s) */
+    uint64_t agg_hs;
+    double   agg_w;
+    unsigned agg_online, agg_stale, agg_offline;
+
+    session_t sessions[SESSION_CAP];
+    session_t admin_sessions[SESSION_CAP];
+    uint8_t   admin_salt[16];
+    uint8_t   admin_hash[32];
+    char      admin_salt_hex[33];
+    char      admin_hash_hex[65];
+    char      admin_pw[128];
+    bool      admin_is_default;
+    bool      admin_ready;
+    rl_slot_t  rl[RL_CAP];
+
+    uint64_t hist_hs[FLEET_HIST_SAMPLES];
+    double   hist_w[FLEET_HIST_SAMPLES];
+    struct { char algo[FLEET_NAME_MAX]; uint64_t hs[FLEET_HIST_SAMPLES]; } algo_hist[64];
+    uint32_t algo_hist_n;
+    uint32_t hist_len;
+    uint32_t hist_pos; /* next write position */
+
+    conn_t   conns[MAX_CONNS];
+    conn_t  *by_fd[MAX_FDS];
+} hub_t;
+
+static hub_t H;
+/* Read by the worker without touching the epoll thread's registry. A
+ * previously joined peer stays known even if its heartbeat goes stale. */
+static atomic_bool local_seen, peer_seen;
+static _Atomic uint64_t singleton_after;
+
+/* forward declarations */
+static void handle_request(conn_t *c);
+static void finish_response(conn_t *c);
+static void flush_out(conn_t *c);
+static void close_conn(conn_t *c);
+static void sse_send(conn_t *c, const char *frame, size_t len);
+static void sse_broadcast(const char *frame, size_t len);
+static void sse_alert(const char *type, const char *id_hex,
+                      const char *host);
+static bool state_save(void);
+
+/* ------------------------------------------------------------- utilities */
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static size_t find_crlf2(const char *buf, size_t len)
+{
+    if (len < 4) return NOT_FOUND;
+    for (size_t i = 0; i + 4 <= len; ++i)
+        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+            buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            return i;
+    return NOT_FOUND;
+}
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int hex32_decode(const char hex[65], uint8_t out[FLEET_HMAC_LEN])
+{
+    for (size_t i = 0; i < FLEET_HMAC_LEN; ++i) {
+        int hi = hexval(hex[2 * i]);
+        int lo = hexval(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static void hex32_encode(const uint8_t in[FLEET_HMAC_LEN], char out[65])
+{
+    static const char tbl[] = "0123456789abcdef";
+    for (size_t i = 0; i < FLEET_HMAC_LEN; ++i) {
+        out[2 * i]     = tbl[in[i] >> 4];
+        out[2 * i + 1] = tbl[in[i] & 0x0fu];
+    }
+    out[2 * FLEET_HMAC_LEN] = '\0';
+}
+
+static const char *http_reason(int code)
+{
+    switch (code) {
+    case 200: return "OK";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    default:  return "OK";
+    }
+}
+
+static void ep_mod(int fd, uint32_t events)
+{
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = events;
+    ev.data.fd = fd;
+    epoll_ctl(H.epfd, EPOLL_CTL_MOD, fd, &ev);
+}
+
+/* Effective client IP: X-Forwarded-For first hop when --trust-proxy. */
+static uint32_t client_ip(const conn_t *c)
+{
+    if (H.cfg.trust_proxy && c->have_xff) {
+        char ip[XFF_MAX];
+        size_t n = 0;
+        while (n < sizeof ip - 1 && c->xff[n] && c->xff[n] != ',') n++;
+        memcpy(ip, c->xff, n);
+        ip[n] = '\0';
+        for (char *p = ip; *p; ++p) { /* trim trailing spaces */
+            if (*p == ' ') *p = '\0';
+        }
+        struct in_addr ia;
+        if (inet_pton(AF_INET, ip, &ia) == 1) return ntohl(ia.s_addr);
+    }
+    return c->peer;
+}
+
+/* ---------------------------------------------------------- SSE broadcast */
+
+static void sse_broadcast(const char *frame, size_t len)
+{
+    for (int i = 0; i < MAX_CONNS; ++i) {
+        conn_t *c = &H.conns[i];
+        if (c->in_use && c->state == C_SSE)
+            sse_send(c, frame, len);
+    }
+}
+
+static void sse_alert(const char *type, const char *id_hex, const char *host)
+{
+    char frame[384];
+    int l = snprintf(frame, sizeof frame,
+                     "event: alert\ndata: "
+                     "{\"type\":\"%s\",\"id\":\"%s\",\"host\":\"%s\"}\n\n",
+                     type, id_hex, host);
+    if (l > 0) sse_broadcast(frame, (size_t)l);
+}
+
+/* -------------------------------------------------------------- registry */
+
+static node_slot_t *node_find(const uint8_t id[FLEET_NODE_ID_LEN])
+{
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i)
+        if (H.nodes[i].used &&
+            memcmp(H.nodes[i].tele.node_id, id, FLEET_NODE_ID_LEN) == 0)
+            return &H.nodes[i];
+    return NULL;
+}
+
+static node_slot_t *node_claim(void)
+{
+    node_slot_t *victim = NULL;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+        if (!H.nodes[i].used) return &H.nodes[i];
+        if (!victim || H.nodes[i].last_ms < victim->last_ms)
+            victim = &H.nodes[i];
+    }
+    /* table full: evict the least recently seen (offline-est) node */
+    return victim;
+}
+
+static unsigned gpu_enabled_count(const fleet_telemetry_t *t)
+{
+    unsigned n = 0;
+    for (uint32_t i = 0; i < t->gpu_count; ++i)
+        if (t->gpus[i].enabled) n++;
+    return n;
+}
+
+/* Persist-relevant telemetry: identity, configuration and layout, not
+ * the rapidly changing rates/temps/counters. Avoids rewriting the state
+ * file on every heartbeat while still capturing coin/version/GPU changes. */
+static bool telemetry_stable_equal(const fleet_telemetry_t *a,
+                                   const fleet_telemetry_t *b)
+{
+    if (memcmp(a->node_id, b->node_id, FLEET_NODE_ID_LEN) != 0 ||
+        strcmp(a->hostname, b->hostname) != 0 ||
+        strcmp(a->os, b->os) != 0 ||
+        strcmp(a->version, b->version) != 0 ||
+        strcmp(a->algo, b->algo) != 0 ||
+        strcmp(a->pool_url, b->pool_url) != 0 ||
+        strcmp(a->cpu_algo, b->cpu_algo) != 0 ||
+        a->gpu_count != b->gpu_count)
+        return false;
+    for (uint32_t i = 0; i < a->gpu_count; ++i) {
+        const fleet_gpu_t *ga = &a->gpus[i];
+        const fleet_gpu_t *gb = &b->gpus[i];
+        if (ga->id != gb->id ||
+            strcmp(ga->name, gb->name) != 0 ||
+            strcmp(ga->bus_id, gb->bus_id) != 0 ||
+            ga->enabled != gb->enabled ||
+            ga->core_lock != gb->core_lock ||
+            ga->mem_lock != gb->mem_lock ||
+            ga->core_off != gb->core_off ||
+            ga->mem_off != gb->mem_off)
+            return false;
+    }
+    return true;
+}
+
+static node_slot_t *node_upsert(const fleet_telemetry_t *t)
+{
+    node_slot_t *s = node_find(t->node_id);
+    bool persist = false;
+    if (!s) {
+        s = node_claim();
+        s->used = true;
+        s->qh = 0;
+        s->qc = 0;
+        s->beats = 0;
+        s->prev_status = 0;
+        persist = true;
+    } else if (!telemetry_stable_equal(&s->tele, t)) {
+        persist = true;
+    }
+    s->remembered = false;
+    if (s->beats > 0) { /* GPU-drop instant alert (§3 Sprint 2) */
+        unsigned prev_on = gpu_enabled_count(&s->tele);
+        unsigned now_on = gpu_enabled_count(t);
+        if (now_on < prev_on) {
+            char hex[2 * FLEET_NODE_ID_LEN + 1];
+            fleet_id_to_hex(t->node_id, hex);
+            sse_alert("GPU_DROPPED", hex, t->hostname);
+        }
+    }
+    s->tele = *t;
+    s->last_ms = H.now_ms;
+    s->beats++;
+    if (persist) {
+        H.state_dirty = true;
+        state_save();
+    }
+    return s;
+}
+
+static const char *node_status(const node_slot_t *s)
+{
+    if (s->remembered) return "offline";
+    uint64_t ago = H.now_ms - s->last_ms;
+    if (ago <= H.stale_ms) return "online";
+    if (ago <= H.offline_ms) return "stale";
+    return "offline";
+}
+
+static void cmd_enqueue(node_slot_t *n, const qcmd_t *cmd,
+                        unsigned *dropped)
+{
+    if (n->qc == CMDQ_CAP) { /* full: drop the oldest, log via dropped */
+        n->qh = (n->qh + 1) % CMDQ_CAP;
+        n->qc--;
+        (*dropped)++;
+    }
+    n->q[(n->qh + n->qc) % CMDQ_CAP] = *cmd;
+    n->qc++;
+}
+
+/* ------------------------------------------------------- sessions + rl */
+
+static bool session_valid_hex(const char hex[65])
+{
+    uint8_t id[32];
+    if (hex32_decode(hex, id) != 0) return false;
+    for (int i = 0; i < SESSION_CAP; ++i) {
+        const session_t *s = &H.sessions[i];
+        if (!s->used) continue;
+        if (H.now_ms < s->expires_ms &&
+            CRYPTO_memcmp(s->id, id, sizeof s->id) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void session_add(const uint8_t sid[32], uint64_t expires_ms)
+{
+    session_t *free_slot = NULL;
+    session_t *expired = NULL;
+    session_t *oldest = &H.sessions[0];
+    for (int i = 0; i < SESSION_CAP; ++i) {
+        session_t *s = &H.sessions[i];
+        if (!s->used) { free_slot = s; break; }
+        if (H.now_ms >= s->expires_ms && !expired) expired = s;
+        if (s->expires_ms < oldest->expires_ms) oldest = s;
+    }
+    session_t *s = free_slot ? free_slot : (expired ? expired : oldest);
+    s->used = true;
+    memcpy(s->id, sid, sizeof s->id);
+    s->expires_ms = expires_ms;
+}
+
+static bool admin_session_valid_hex(const char hex[65], bool touch)
+{
+    uint8_t id[32];
+    if (hex32_decode(hex, id) != 0) return false;
+    for (int i = 0; i < SESSION_CAP; ++i) {
+        session_t *s = &H.admin_sessions[i];
+        if (!s->used) continue;
+        if (H.now_ms < s->expires_ms &&
+            (!s->idle_timeout || (H.now_ms - s->last_active_ms) < H.admin_idle_ms) &&
+            CRYPTO_memcmp(s->id, id, sizeof s->id) == 0) {
+            if (touch) s->last_active_ms = H.now_ms;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void admin_session_add(const uint8_t sid[32], uint64_t expires_ms,
+                              bool idle_timeout)
+{
+    session_t *free_slot = NULL;
+    session_t *expired = NULL;
+    session_t *oldest = &H.admin_sessions[0];
+    for (int i = 0; i < SESSION_CAP; ++i) {
+        session_t *s = &H.admin_sessions[i];
+        if (!s->used) { free_slot = s; break; }
+        if ((H.now_ms >= s->expires_ms ||
+             (s->idle_timeout && (H.now_ms - s->last_active_ms) >= H.admin_idle_ms)) &&
+            !expired)
+            expired = s;
+        if (s->expires_ms < oldest->expires_ms) oldest = s;
+    }
+    session_t *s = free_slot ? free_slot : (expired ? expired : oldest);
+    s->used = true;
+    memcpy(s->id, sid, sizeof s->id);
+    s->expires_ms = expires_ms;
+    s->last_active_ms = H.now_ms;
+    s->idle_timeout = idle_timeout;
+}
+
+static void admin_session_revoke_hex(const char hex[65])
+{
+    uint8_t id[32];
+    if (hex32_decode(hex, id) != 0) return;
+    for (int i = 0; i < SESSION_CAP; ++i) {
+        session_t *s = &H.admin_sessions[i];
+        if (s->used && CRYPTO_memcmp(s->id, id, sizeof s->id) == 0)
+            memset(s, 0, sizeof *s);
+    }
+}
+
+static bool admin_pbkdf2(const char *pw, size_t len, const uint8_t salt[16],
+                         uint8_t out[32])
+{
+    return PKCS5_PBKDF2_HMAC(pw, (int)len, salt, 16, 10000, EVP_sha256(),
+                             32, out) == 1;
+}
+
+static bool admin_set_password(const char *pw, size_t len)
+{
+    uint8_t salt[16], hash[32];
+    if (RAND_bytes(salt, sizeof salt) != 1) return false;
+    if (!admin_pbkdf2(pw, len, salt, hash)) return false;
+    memcpy(H.admin_salt, salt, sizeof salt);
+    memcpy(H.admin_hash, hash, sizeof hash);
+    fleet_id_to_hex(H.admin_salt, H.admin_salt_hex);
+    hex32_encode(H.admin_hash, H.admin_hash_hex);
+    H.admin_ready = true;
+    OPENSSL_cleanse(salt, sizeof salt);
+    OPENSSL_cleanse(hash, sizeof hash);
+    return true;
+}
+
+static bool admin_verify_password(const char *pw, size_t len)
+{
+    if (!H.admin_ready || len == 0) return false;
+    uint8_t hash[32];
+    if (!admin_pbkdf2(pw, len, H.admin_salt, hash)) return false;
+    bool ok = CRYPTO_memcmp(hash, H.admin_hash, sizeof hash) == 0;
+    OPENSSL_cleanse(hash, sizeof hash);
+    return ok;
+}
+
+static bool admin_gen_initial_password(char out[17])
+{
+    static const char alpha[] =
+        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    const size_t n = sizeof alpha - 1; /* 57 */
+    uint8_t b;
+    for (int i = 0; i < 16; ++i) {
+        do {
+            if (RAND_bytes(&b, 1) != 1) return false;
+        } while (b >= 256 - (256 % n));
+        out[i] = alpha[b % n];
+    }
+    out[16] = '\0';
+    return true;
+}
+
+static rl_slot_t *rl_slot(uint32_t ip)
+{
+    rl_slot_t *free_slot = NULL;
+    rl_slot_t *oldest = &H.rl[0];
+    for (int i = 0; i < RL_CAP; ++i) {
+        rl_slot_t *s = &H.rl[i];
+        if (!s->used) { free_slot = s; break; }
+        if (s->ip == ip) return s;
+        if (s->window_ms < oldest->window_ms) oldest = s;
+    }
+    if (free_slot) {
+        free_slot->used = true;
+        free_slot->ip = ip;
+        free_slot->window_ms = H.now_ms;
+        free_slot->fails = 0;
+        return free_slot;
+    }
+    oldest->ip = ip;
+    oldest->window_ms = H.now_ms;
+    oldest->fails = 0;
+    return oldest;
+}
+
+static bool rl_blocked(uint32_t ip)
+{
+    rl_slot_t *s = rl_slot(ip);
+    if (H.now_ms - s->window_ms >= RL_WINDOW_MS) {
+        s->window_ms = H.now_ms;
+        s->fails = 0;
+        return false;
+    }
+    return s->fails >= RL_MAX_FAILS;
+}
+
+static void rl_fail(uint32_t ip)
+{
+    rl_slot_t *s = rl_slot(ip);
+    if (H.now_ms - s->window_ms >= RL_WINDOW_MS) {
+        s->window_ms = H.now_ms;
+        s->fails = 0;
+    }
+    s->fails++;
+}
+
+static void rl_reset(uint32_t ip)
+{
+    rl_slot_t *s = rl_slot(ip);
+    s->fails = 0;
+    s->window_ms = H.now_ms;
+}
+
+/* ------------------------------------------------------------ connections */
+
+static void close_conn(conn_t *c)
+{
+    if (c->fd >= 0) {
+        epoll_ctl(H.epfd, EPOLL_CTL_DEL, c->fd, NULL);
+        if (c->fd < MAX_FDS) H.by_fd[c->fd] = NULL;
+        close(c->fd);
+        c->fd = -1;
+    }
+    if (c->ssl) {
+        SSL_free(c->ssl); /* also frees the paired memory BIOs */
+        c->ssl = NULL;
+        c->rbio = NULL;
+        c->wbio = NULL;
+    }
+    free(c->body_ext);
+    c->body_ext = NULL;
+    free(c->cout);
+    c->cout = NULL;
+    c->cout_len = c->cout_sent = 0;
+    free(c->out);
+    c->out = NULL;
+    c->out_len = c->out_sent = 0;
+    c->in_use = false;
+}
+
+static void reset_for_next_request(conn_t *c)
+{
+    /* keep pipelined leftovers if any (inline mode only) */
+    if (c->headers_done && !c->body_ext &&
+        c->in_len > c->hdr_end + c->cl) {
+        size_t left = c->in_len - (c->hdr_end + c->cl);
+        memmove(c->in, c->in + c->hdr_end + c->cl, left);
+        c->in_len = left;
+    } else {
+        c->in_len = 0;
+    }
+    free(c->body_ext);
+    c->body_ext = NULL;
+    c->body_ext_len = 0;
+    c->headers_done = false;
+    c->have_cl = false;
+    c->cl = 0;
+    c->have_sig = false;
+    c->sig[0] = '\0';
+    c->have_auth = false;
+    c->auth[0] = '\0';
+    c->have_host = false;
+    c->host[0] = '\0';
+    c->have_cookie = false;
+    c->cookie[0] = '\0';
+    c->have_xff = false;
+    c->have_xfp_https = false;
+    c->xff[0] = '\0';
+    c->conn_close = false;
+    c->te_rejected = false;
+    c->method = M_OTHER;
+    c->is_sse = false;
+    c->state = C_READ;
+}
+
+static void finish_response(conn_t *c)
+{
+    bool do_close = !c->is_sse && (c->conn_close || !c->keep_alive);
+    free(c->out);
+    c->out = NULL;
+    c->out_len = 0;
+    c->out_sent = 0;
+    if (do_close) {
+        close_conn(c);
+        return;
+    }
+    if (c->is_sse) { /* stream stays open; tick() pushes events */
+        c->state = C_SSE;
+        ep_mod(c->fd, EPOLLIN);
+        return;
+    }
+    reset_for_next_request(c);
+    ep_mod(c->fd, EPOLLIN);
+}
+
+/* Appends plaintext bytes to the pending write buffer (grow-only). */
+static void out_append(conn_t *c, const char *data, size_t len)
+{
+    char *grown = realloc(c->out, c->out_len + len);
+    if (!grown) { c->conn_close = true; return; } /* best-effort OOM path */
+    c->out = grown;
+    memcpy(c->out + c->out_len, data, len);
+    c->out_len += len;
+}
+
+/* Appends ciphertext / raw bytes pending on the socket. */
+static void cout_append(conn_t *c, const char *data, size_t len)
+{
+    char *grown = realloc(c->cout, c->cout_len + len);
+    if (!grown) { c->conn_close = true; return; } /* best-effort OOM path */
+    c->cout = grown;
+    memcpy(c->cout + c->cout_len, data, len);
+    c->cout_len += len;
+}
+
+/* Drains all pending ciphertext from the SSL write BIO into cout. */
+static void drain_wbio_append(conn_t *c)
+{
+    for (;;) {
+        size_t pend = (size_t)BIO_ctrl_pending(c->wbio);
+        if (pend == 0) break;
+        char tmp[16384];
+        if (pend > sizeof tmp) pend = sizeof tmp;
+        int n = BIO_read(c->wbio, tmp, (int)pend);
+        if (n <= 0) break;
+        cout_append(c, tmp, (size_t)n);
+    }
+}
+
+/*
+ * Unified socket writer: flushes pending cout bytes first, then feeds the
+ * plaintext response buffer through write() or SSL_write(). Safe for every
+ * conn state (C_READ pushes handshake bytes, C_WRITE sends responses,
+ * C_SSE sends stream frames).
+ */
+static void flush_out(conn_t *c)
+{
+    for (;;) {
+        /* a) pending ciphertext / raw bytes first */
+        if (c->cout_sent < c->cout_len) {
+            ssize_t w = write(c->fd, c->cout + c->cout_sent,
+                              c->cout_len - c->cout_sent);
+            if (w > 0) {
+                c->cout_sent += (size_t)w;
+                c->last_ms = H.now_ms;
+                if (c->cout_sent == c->cout_len) {
+                    free(c->cout);
+                    c->cout = NULL;
+                    c->cout_len = c->cout_sent = 0;
+                }
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ep_mod(c->fd, EPOLLIN | EPOLLOUT);
+                return;
+            }
+            close_conn(c);
+            return;
+        }
+
+        /* b) nothing pending? */
+        if (c->out_sent >= c->out_len) break;
+
+        /* c) produce more socket bytes */
+        if (!c->is_tls) {
+            ssize_t w = write(c->fd, c->out + c->out_sent,
+                              c->out_len - c->out_sent);
+            if (w > 0) {
+                c->out_sent += (size_t)w;
+                c->last_ms = H.now_ms;
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ep_mod(c->fd, EPOLLIN | EPOLLOUT);
+                return;
+            }
+            close_conn(c);
+            return;
+        }
+
+        int n = SSL_write(c->ssl, c->out + c->out_sent,
+                          (int)(c->out_len - c->out_sent));
+        if (n > 0) {
+            c->out_sent += (size_t)n;
+            drain_wbio_append(c);
+            continue;
+        }
+        int err = SSL_get_error(c->ssl, n);
+        if (err == SSL_ERROR_WANT_WRITE) {
+            drain_wbio_append(c);
+            continue; /* cout flushed on the next loop pass */
+        }
+        if (err == SSL_ERROR_WANT_READ) {
+            ep_mod(c->fd, EPOLLIN);
+            return;
+        }
+        close_conn(c);
+        return;
+    }
+
+    /* d) everything handed to the socket */
+    if (c->state == C_SSE) {
+        free(c->out);
+        c->out = NULL;
+        c->out_len = c->out_sent = 0;
+        return;
+    }
+    if (c->state == C_READ) { /* cout-only push (e.g. handshake bytes) */
+        ep_mod(c->fd, EPOLLIN);
+        return;
+    }
+    finish_response(c);
+}
+
+/* SSE stream frame send (small frames; buffers via out if socket blocks). */
+static void sse_send(conn_t *c, const char *frame, size_t len)
+{
+    out_append(c, frame, len);
+    flush_out(c);
+}
+
+/*
+ * Builds the full response into c->out and switches the conn to C_WRITE.
+ * extra_hdrs (optional) must already end with CRLF.
+ */
+static void respond(conn_t *c, int code, const char *ctype,
+                    const char *body, size_t blen, const char *extra_hdrs)
+{
+    bool keep = c->keep_alive && !c->conn_close;
+    char date[40] = "Thu, 01 Jan 1970 00:00:00 GMT";
+    time_t now = time(NULL);
+    struct tm g;
+    if (gmtime_r(&now, &g)) {
+        char tmp[40];
+        if (strftime(tmp, sizeof tmp, "%a, %d %b %Y %H:%M:%S GMT", &g))
+            snprintf(date, sizeof date, "%s", tmp);
+    }
+    char hdr[640];
+    int hl = snprintf(hdr, sizeof hdr,
+                      "HTTP/1.1 %d %s\r\n"
+                      "Date: %s\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: %s\r\n"
+                      "%s"
+                      "\r\n",
+                      code, http_reason(code), date, ctype, blen,
+                      keep ? "keep-alive" : "close",
+                      extra_hdrs ? extra_hdrs : "");
+    if (hl < 0 || (size_t)hl >= sizeof hdr) {
+        close_conn(c);
+        return;
+    }
+    free(c->out);
+    c->out = malloc((size_t)hl + blen);
+    if (!c->out) { /* OOM: nothing to send, close cleanly */
+        c->out_len = 0;
+        c->out_sent = 0;
+        c->conn_close = true;
+        close_conn(c);
+        return;
+    }
+    memcpy(c->out, hdr, (size_t)hl);
+    if (blen) memcpy(c->out + (size_t)hl, body, blen);
+    c->out_len = (size_t)hl + blen;
+    c->out_sent = 0;
+    c->state = C_WRITE;
+    if (!keep) c->conn_close = true;
+    flush_out(c);
+}
+
+static void respond_redirect(conn_t *c, const char *location)
+{
+    char extra[512];
+    snprintf(extra, sizeof extra, "Location: %s\r\n", location);
+    respond(c, 302, CT_HTML, "", 0, extra);
+}
+
+/* Plain HTTP hit the TLS port -> 301 to the https:// equivalent (§1.2).
+ * GET/HEAD (browsers) AND POST (workers pointing at http:// by mistake)
+ * get the redirect; unparseable garbage is dropped silently. */
+static void respond_https_redirect(conn_t *c)
+{
+    if (c->method != M_GET && c->method != M_HEAD && c->method != M_POST) {
+        close_conn(c);
+        return;
+    }
+    const char *host = c->have_host ? c->host : H.cfg.bind_host;
+    const char *path = c->path[0] ? c->path : "/";
+    char loc[512];
+    if (strchr(host, ':'))
+        snprintf(loc, sizeof loc, "https://%s%s", host, path);
+    else
+        snprintf(loc, sizeof loc, "https://%s:%u%s", host, H.cfg.port, path);
+    char extra[576];
+    snprintf(extra, sizeof extra, "Location: %s\r\n", loc);
+    c->conn_close = true;
+    respond(c, 301, CT_HTML, REDIRECT_BODY, sizeof REDIRECT_BODY - 1, extra);
+}
+
+/* SSE handshake response (headers only; events follow from tick()). */
+static void respond_sse(conn_t *c)
+{
+    static const char hdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Accel-Buffering: no\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n"
+        ": ok\n\n";
+    free(c->out);
+    c->out = malloc(sizeof hdr - 1);
+    if (!c->out) {
+        c->conn_close = true;
+        close_conn(c);
+        return;
+    }
+    memcpy(c->out, hdr, sizeof hdr - 1);
+    c->out_len = sizeof hdr - 1;
+    c->out_sent = 0;
+    c->is_sse = true;
+    c->state = C_WRITE;
+    flush_out(c);
+}
+
+/* --------------------------------------------------------- request parsing */
+
+static int parse_headers(conn_t *c, size_t hdr_end)
+{
+    const char *p = c->in;
+    const char *end = p + hdr_end;
+
+    /* request line: METHOD SP PATH SP VERSION */
+    const char *sp1 = memchr(p, ' ', (size_t)(end - p));
+    if (!sp1) return -1;
+    size_t mlen = (size_t)(sp1 - p);
+    if (mlen == 3 && memcmp(p, "GET", 3) == 0) c->method = M_GET;
+    else if (mlen == 4 && memcmp(p, "POST", 4) == 0) c->method = M_POST;
+    else if (mlen == 4 && memcmp(p, "HEAD", 4) == 0) c->method = M_HEAD;
+    else c->method = M_OTHER;
+
+    const char *pp = sp1 + 1;
+    const char *sp2 = memchr(pp, ' ', (size_t)(end - pp));
+    if (!sp2) return -1;
+    size_t plen = (size_t)(sp2 - pp);
+    if (plen == 0 || plen >= sizeof c->path) return -1;
+    memcpy(c->path, pp, plen);
+    c->path[plen] = '\0';
+    char *q = strchr(c->path, '?');
+    if (q) *q = '\0';
+
+    c->keep_alive = (memcmp(sp2 + 1, "HTTP/1.1", 8) == 0);
+
+    /* header lines */
+    const char *lp = memchr(p, '\n', (size_t)(end - p));
+    if (!lp) return -1;
+    lp += 1;
+    while (lp < end) {
+        const char *nle = memchr(lp, '\n', (size_t)(end - lp));
+        if (!nle) break;
+        size_t llen = (size_t)(nle - lp);
+        if (llen && lp[llen - 1] == '\r') llen--;
+        const char *colon = memchr(lp, ':', llen);
+        if (colon && colon > lp) {
+            size_t nlen = (size_t)(colon - lp);
+            const char *val = colon + 1;
+            size_t vlen = llen - nlen - 1;
+            while (vlen && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+            while (vlen && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t'))
+                vlen--;
+
+            if (nlen == 14 && strncasecmp(lp, "Content-Length", 14) == 0) {
+                if (!vlen) return -1;
+                char tmp[24];
+                if (vlen >= sizeof tmp) return -1;
+                memcpy(tmp, val, vlen);
+                tmp[vlen] = '\0';
+                char *e = NULL;
+                unsigned long long clv = strtoull(tmp, &e, 10);
+                if (!e || *e != '\0') return -1;
+                c->cl = (size_t)clv;
+                c->have_cl = true;
+            } else if (nlen == 11 &&
+                       strncasecmp(lp, "X-Fleet-Sig", 11) == 0) {
+                c->have_sig = false;
+                if (vlen == 64) {
+                    memcpy(c->sig, val, 64);
+                    c->sig[64] = '\0';
+                    for (size_t i = 0; i < 64; ++i)
+                        if (hexval(c->sig[i]) < 0) { c->sig[0] = '\0'; break; }
+                    if (c->sig[0]) c->have_sig = true;
+                }
+            } else if (nlen == 13 &&
+                       strncasecmp(lp, "Authorization", 13) == 0) {
+                if (vlen < sizeof c->auth) {
+                    memcpy(c->auth, val, vlen);
+                    c->auth[vlen] = '\0';
+                    c->have_auth = true;
+                } else {
+                    c->have_auth = false;
+                }
+            } else if (nlen == 4 && strncasecmp(lp, "Host", 4) == 0) {
+                if (vlen < sizeof c->host) {
+                    memcpy(c->host, val, vlen);
+                    c->host[vlen] = '\0';
+                    c->have_host = true;
+                } else {
+                    c->have_host = false;
+                }
+            } else if (nlen == 6 && strncasecmp(lp, "Cookie", 6) == 0) {
+                if (vlen < sizeof c->cookie) {
+                    memcpy(c->cookie, val, vlen);
+                    c->cookie[vlen] = '\0';
+                    c->have_cookie = true;
+                } else {
+                    c->have_cookie = false;
+                }
+            } else if (nlen == 15 &&
+                       strncasecmp(lp, "X-Forwarded-For", 15) == 0) {
+                if (vlen < sizeof c->xff) {
+                    memcpy(c->xff, val, vlen);
+                    c->xff[vlen] = '\0';
+                    c->have_xff = true;
+                } else {
+                    c->have_xff = false;
+                }
+            } else if (nlen == 17 &&
+                       strncasecmp(lp, "X-Forwarded-Proto", 17) == 0) {
+                c->have_xfp_https = (vlen == 5 && strncasecmp(val, "https", 5) == 0);
+            } else if (nlen == 10 &&
+                       strncasecmp(lp, "Connection", 10) == 0) {
+                if (vlen >= 5 && strncasecmp(val, "close", 5) == 0)
+                    c->conn_close = true;
+                else if (vlen >= 10 &&
+                         strncasecmp(val, "keep-alive", 10) == 0)
+                    c->keep_alive = true;
+            } else if (nlen == 17 &&
+                       strncasecmp(lp, "Transfer-Encoding", 17) == 0) {
+                c->te_rejected = true;
+            }
+        }
+        lp = nle + 1;
+    }
+    if (!c->have_cl) c->cl = 0;
+    return 0;
+}
+
+/*
+ * Shared post-read hook: header discovery + validation + body routing.
+ * Returns 1 = full request accumulated (dispatch), 0 = keep reading,
+ * -1 = error response already sent (caller returns).
+ */
+static int after_read_bytes(conn_t *c)
+{
+    if (!c->headers_done) {
+        size_t pos = find_crlf2(c->in, c->in_len);
+        if (pos == NOT_FOUND) return 0;
+        if (pos > HDR_MAX) {
+            c->conn_close = true;
+            respond(c, 431, CT_JSON, ERR431, strlen(ERR431), NULL);
+            return -1;
+        }
+        if (parse_headers(c, pos + 4) != 0) {
+            c->conn_close = true;
+            respond(c, 400, CT_JSON, ERR400, strlen(ERR400), NULL);
+            return -1;
+        }
+        c->hdr_end = pos + 4;
+        c->headers_done = true;
+        if (c->cl > BODY_MAX) {
+            c->conn_close = true;
+            respond(c, 413, CT_JSON, ERR413, strlen(ERR413), NULL);
+            return -1;
+        }
+        if (c->cl > IN_CAP - c->hdr_end) {
+            c->body_ext = malloc(c->cl ? c->cl : 1);
+            if (!c->body_ext) {
+                respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+                return -1;
+            }
+            size_t have = c->in_len - c->hdr_end;
+            memcpy(c->body_ext, c->in + c->hdr_end, have);
+            c->body_ext_len = have;
+        }
+    }
+    if (c->headers_done) {
+        size_t have = c->body_ext ? c->body_ext_len : c->in_len - c->hdr_end;
+        if (have >= c->cl) return 1;
+    }
+    return 0;
+}
+
+/* Computes the next read destination for the request state machine.
+ * Returns false when the request is already complete (cap==0 semantics). */
+static bool next_read_target(conn_t *c, char **dst, size_t *cap)
+{
+    if (!c->headers_done) {
+        if (c->in_len >= IN_CAP) return false;
+        *dst = c->in + c->in_len;
+        *cap = IN_CAP - c->in_len;
+        return true;
+    }
+    if (c->body_ext) {
+        if (c->body_ext_len >= c->cl) return false;
+        *dst = c->body_ext + c->body_ext_len;
+        *cap = c->cl - c->body_ext_len;
+        return true;
+    }
+    if (c->in_len >= IN_CAP) return false;
+    *dst = c->in + c->in_len;
+    *cap = IN_CAP - c->in_len;
+    return true;
+}
+
+static void on_readable(conn_t *c);
+
+static void plain_read(conn_t *c)
+{
+    for (;;) {
+        if (c->state != C_READ) return;
+
+        char *dst = NULL;
+        size_t cap = 0;
+        if (!next_read_target(c, &dst, &cap)) {
+            /* headers never complete, or body complete (ext mode) */
+            if (c->headers_done &&
+                (c->body_ext ? c->body_ext_len : c->in_len - c->hdr_end)
+                    >= c->cl) {
+                handle_request(c);
+                return;
+            }
+            c->conn_close = true;
+            respond(c, 431, CT_JSON, ERR431, strlen(ERR431), NULL);
+            return;
+        }
+
+        ssize_t r = read(c->fd, dst, cap);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            close_conn(c);
+            return;
+        }
+        if (r == 0) { /* EOF */
+            close_conn(c);
+            return;
+        }
+        if (c->body_ext) c->body_ext_len += (size_t)r;
+        else c->in_len += (size_t)r;
+        c->last_ms = H.now_ms;
+
+        int rc = after_read_bytes(c);
+        if (rc < 0) return;
+        if (rc == 1) {
+            handle_request(c);
+            return;
+        }
+    }
+}
+
+static void tls_read(conn_t *c)
+{
+    char cipher[16384];
+
+    /* 1. socket ciphertext -> read BIO */
+    for (;;) {
+        ssize_t r = read(c->fd, cipher, sizeof cipher);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close_conn(c);
+            return;
+        }
+        if (r == 0) { /* EOF */
+            close_conn(c);
+            return;
+        }
+        if (BIO_write(c->rbio, cipher, (int)r) != (int)r) {
+            close_conn(c);
+            return;
+        }
+        c->last_ms = H.now_ms;
+    }
+
+    /* 2. drive the handshake */
+    if (!c->hs_done) {
+        int hr = SSL_accept(c->ssl);
+        if (hr != 1) {
+            int err = SSL_get_error(c->ssl, hr);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+                close_conn(c);
+                return;
+            }
+            drain_wbio_append(c);
+            flush_out(c); /* push handshake bytes; state == C_READ path */
+            return;
+        }
+        c->hs_done = true;
+    }
+
+    /* 3. plaintext -> request buffers */
+    for (;;) {
+        if (c->state != C_READ) return;
+
+        char *dst = NULL;
+        size_t cap = 0;
+        if (!next_read_target(c, &dst, &cap)) {
+            if (c->headers_done &&
+                (c->body_ext ? c->body_ext_len : c->in_len - c->hdr_end)
+                    >= c->cl) {
+                handle_request(c);
+                return;
+            }
+            c->conn_close = true;
+            respond(c, 431, CT_JSON, ERR431, strlen(ERR431), NULL);
+            return;
+        }
+
+        int n = SSL_read(c->ssl, dst, (int)cap);
+        if (n > 0) {
+            if (c->body_ext) c->body_ext_len += (size_t)n;
+            else c->in_len += (size_t)n;
+            c->last_ms = H.now_ms;
+
+            int rc = after_read_bytes(c);
+            if (rc < 0) return;
+            if (rc == 1) {
+                handle_request(c);
+                return;
+            }
+            continue;
+        }
+        int err = SSL_get_error(c->ssl, n);
+        if (err == SSL_ERROR_WANT_READ) break;
+        if (err == SSL_ERROR_WANT_WRITE) break; /* drained below */
+        close_conn(c);
+        return;
+    }
+
+    drain_wbio_append(c);
+    flush_out(c);
+}
+
+/* SSE conns: drain the client side purely to detect EOF / close_notify. */
+static void sse_drain(conn_t *c)
+{
+    char scratch[4096];
+    if (!c->is_tls) {
+        ssize_t r = read(c->fd, scratch, sizeof scratch);
+        if (r == 0) {
+            close_conn(c);
+            return;
+        }
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+            errno != EINTR)
+            close_conn(c);
+        return;
+    }
+    int n = SSL_read(c->ssl, scratch, (int)sizeof scratch);
+    if (n <= 0) {
+        int err = SSL_get_error(c->ssl, n);
+        if (err == SSL_ERROR_WANT_READ) return;
+        close_conn(c);
+    }
+}
+
+static bool tls_setup(conn_t *c)
+{
+    c->ssl = SSL_new(H.ssl_ctx);
+    if (!c->ssl) return false;
+    c->rbio = BIO_new(BIO_s_mem());
+    c->wbio = BIO_new(BIO_s_mem());
+    if (!c->rbio || !c->wbio) {
+        BIO_free(c->rbio);
+        BIO_free(c->wbio);
+        c->rbio = c->wbio = NULL;
+        SSL_free(c->ssl);
+        c->ssl = NULL;
+        return false;
+    }
+    SSL_set_bio(c->ssl, c->rbio, c->wbio); /* SSL owns both BIOs now */
+    SSL_set_accept_state(c->ssl);
+    c->is_tls = true;
+    return true;
+}
+
+static void on_readable(conn_t *c)
+{
+    /* SSE connections only ever expect EOF from the client */
+    if (c->state == C_SSE) {
+        sse_drain(c);
+        return;
+    }
+    if (c->state != C_READ) return;
+
+    /* First-byte peek (plan §1.2): TLS ClientHello starts with 0x16;
+     * anything else on the TLS port is plain HTTP -> parse & 301, or drop. */
+    if (H.ssl_ctx && !c->peeked) {
+        char b;
+        ssize_t pr = recv(c->fd, &b, 1, MSG_PEEK);
+        if (pr < 0) {
+            if (errno == EINTR) return;
+            close_conn(c);
+            return;
+        }
+        if (pr == 0) {
+            close_conn(c);
+            return;
+        }
+        c->peeked = true;
+        if ((unsigned char)b != 0x16u) {
+            c->redirect_only = true;
+        } else if (!tls_setup(c)) {
+            close_conn(c);
+            return;
+        }
+    }
+
+    if (c->redirect_only || !H.ssl_ctx) {
+        plain_read(c);
+        return;
+    }
+    tls_read(c);
+}
+
+/* ------------------------------------------------------------- auth layer */
+
+static bool auth_web(const conn_t *c)
+{
+    if (H.cfg.no_auth) return true; /* peer already IP-filtered */
+
+    /* Bearer token */
+    if (c->have_auth && strncmp(c->auth, "Bearer ", 7) == 0) {
+        const char *tok = c->auth + 7;
+        size_t tl = strlen(tok);
+        size_t wl = strlen(H.cfg.web_token);
+        if (tl != 0 && tl == wl &&
+            CRYPTO_memcmp(tok, H.cfg.web_token, tl) == 0)
+            return true;
+    }
+
+    /* Session cookie (Sprint 2 login) */
+    if (c->have_cookie) {
+        const char *p = c->cookie;
+        while ((p = strstr(p, "hooxpu_session=")) != NULL) {
+            p += strlen("hooxpu_session=");
+            if (strlen(p) >= 64) {
+                char hex[65];
+                memcpy(hex, p, 64);
+                hex[64] = '\0';
+                if (session_valid_hex(hex)) return true;
+            }
+            p = strchr(p, ';');
+            if (!p) break;
+            p++;
+        }
+    }
+    return false;
+}
+
+static bool conn_is_https(const conn_t *c)
+{
+    return H.cfg.tls || (H.cfg.trust_proxy && c->have_xfp_https);
+}
+
+static bool auth_admin_ex(const conn_t *c, bool touch)
+{
+    if (H.cfg.read_only_proxy && c->have_xff) return false;
+    if (!H.admin_ready || !auth_web(c)) return false;
+    if (c->have_cookie) {
+        const char *p = c->cookie;
+        while ((p = strstr(p, "hooxpu_admin=")) != NULL) {
+            p += strlen("hooxpu_admin=");
+            if (strlen(p) >= 64) {
+                char hex[65];
+                memcpy(hex, p, 64);
+                hex[64] = '\0';
+                if (admin_session_valid_hex(hex, touch)) return true;
+            }
+            p = strchr(p, ';');
+            if (!p) break;
+            p++;
+        }
+    }
+    return false;
+}
+
+static bool auth_admin(const conn_t *c)
+{
+    return auth_admin_ex(c, false);
+}
+
+static bool auth_admin_touch(const conn_t *c)
+{
+    return auth_admin_ex(c, true);
+}
+
+/* ------------------------------------------- flight sheets (Sprint 3.5 §2.4) */
+
+/* defined with the /api/v1/cmd parsing helpers below */
+static bool jreq_str(yyjson_val *o, const char *k, char *dst, size_t cap);
+
+/* Finds a sheet by exact name; NULL when absent. */
+static flight_sheet_t *flight_find(const char *name)
+{
+    for (uint32_t i = 0; i < H.flight_count; ++i)
+        if (strcmp(H.flights[i].name, name) == 0) return &H.flights[i];
+    return NULL;
+}
+
+#define STATE_FILE_VERSION 1u
+#define STATE_FILE_MAX_BYTES (8u * 1024u * 1024u)
+
+/* ------------------------------------------------------- pinned sheets */
+
+static pin_slot_t *pin_find(const uint8_t id[FLEET_NODE_ID_LEN])
+{
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i)
+        if (H.pins[i].used &&
+            memcmp(H.pins[i].node_id, id, FLEET_NODE_ID_LEN) == 0)
+            return &H.pins[i];
+    return NULL;
+}
+
+static const char *pin_get(const uint8_t id[FLEET_NODE_ID_LEN])
+{
+    pin_slot_t *p = pin_find(id);
+    return (p && p->name[0]) ? p->name : NULL;
+}
+
+static bool pin_set(const uint8_t id[FLEET_NODE_ID_LEN], const char *name)
+{
+    pin_slot_t *p = pin_find(id);
+    if (!name || !name[0]) {
+        if (p) memset(p, 0, sizeof *p);
+        return true;
+    }
+    if (strlen(name) >= FLEET_NAME_MAX) return false;
+    if (!p) {
+        for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+            if (!H.pins[i].used) {
+                p = &H.pins[i];
+                memset(p, 0, sizeof *p);
+                p->used = true;
+                memcpy(p->node_id, id, FLEET_NODE_ID_LEN);
+                break;
+            }
+        }
+    }
+    if (!p) return false;
+    fleet_id_to_hex(p->node_id, p->key_hex);
+    snprintf(p->name, sizeof p->name, "%s", name);
+    return true;
+}
+
+/* --------------------------------------------------- persistent state */
+
+static bool state_parse_sheet(yyjson_val *o, flight_sheet_t *s)
+{
+    memset(s, 0, sizeof *s);
+    yyjson_val *v;
+    size_t l;
+    if ((v = yyjson_obj_get(o, "name")) && yyjson_is_str(v) &&
+        (l = yyjson_get_len(v)) && l < sizeof s->name)
+        memcpy(s->name, yyjson_get_str(v), l);
+    if ((v = yyjson_obj_get(o, "algo")) && yyjson_is_str(v) &&
+        (l = yyjson_get_len(v)) && l < sizeof s->algo)
+        memcpy(s->algo, yyjson_get_str(v), l);
+    if ((v = yyjson_obj_get(o, "url")) && yyjson_is_str(v) &&
+        (l = yyjson_get_len(v)) && l < sizeof s->url)
+        memcpy(s->url, yyjson_get_str(v), l);
+    if ((v = yyjson_obj_get(o, "user")) && yyjson_is_str(v) &&
+        (l = yyjson_get_len(v)) && l < sizeof s->user)
+        memcpy(s->user, yyjson_get_str(v), l);
+    if ((v = yyjson_obj_get(o, "pass")) && yyjson_is_str(v) &&
+        (l = yyjson_get_len(v)) < sizeof s->pass)
+        memcpy(s->pass, yyjson_get_str(v), l);
+
+    if (!s->name[0] || !s->algo[0] || !s->url[0] || !s->user[0]) {
+        fprintf(stderr, "[FLEET] state-file: skipping sheet missing "
+                "name/algo/url/user\n");
+        return false;
+    }
+    v = yyjson_obj_get(o, "cpu_only");
+    if (v) {
+        if (!yyjson_is_bool(v)) {
+            fprintf(stderr, "[FLEET] state-file: skipping sheet with "
+                    "invalid cpu_only\n");
+            return false;
+        }
+        s->cpu_only = yyjson_get_bool(v);
+    }
+    bool has_dual = false;
+    if (!flight_role_from_json(o, "dual", s->dual_algo,
+                               sizeof s->dual_algo, s->dual_url,
+                               sizeof s->dual_url, s->dual_user,
+                               sizeof s->dual_user, s->dual_pass,
+                               sizeof s->dual_pass, &has_dual) ||
+        !flight_cpu_from_json(o, s)) {
+        fprintf(stderr, "[FLEET] state-file: skipping sheet with "
+                "malformed dual/cpu\n");
+        return false;
+    }
+    const char *why = flight_check_sheet(s);
+    if (why) {
+        fprintf(stderr, "[FLEET] state-file: skipping invalid sheet '%s' "
+                "(%s)\n", s->name, why);
+        return false;
+    }
+    return true;
+}
+
+/* Loads --state-file at startup: versioned JSON object
+ *   {"v":1,"flights":[...],"pins":{id:name},"rigs":[telemetry...]}
+ * Missing file = first run. Malformed entries are skipped loudly.
+ * Remembered rigs come back marked offline until their next heartbeat. */
+#define STATE_LOAD_OK      0
+#define STATE_LOAD_MISSING 1
+#define STATE_LOAD_ERROR  -1
+
+static int state_load(void)
+{
+    FILE *f = fopen(H.cfg.state_file, "rb");
+    if (!f) {
+        if (errno == ENOENT) return STATE_LOAD_MISSING;
+        fprintf(stderr, "[FLEET] state-file unreadable (%s): %s\n",
+                strerror(errno), H.cfg.state_file);
+        return STATE_LOAD_ERROR;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fprintf(stderr, "[FLEET] state-file seek failed: %s\n", H.cfg.state_file);
+        fclose(f);
+        return STATE_LOAD_ERROR;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fprintf(stderr, "[FLEET] state-file ftell failed: %s\n", H.cfg.state_file);
+        fclose(f);
+        return STATE_LOAD_ERROR;
+    }
+    rewind(f);
+    if ((unsigned long)sz > STATE_FILE_MAX_BYTES) {
+        fprintf(stderr, "[FLEET] state-file too large (max %u): %s\n",
+                (unsigned)STATE_FILE_MAX_BYTES, H.cfg.state_file);
+        fclose(f);
+        return STATE_LOAD_ERROR;
+    }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return STATE_LOAD_ERROR; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    if (ferror(f)) {
+        fprintf(stderr, "[FLEET] state-file read error: %s\n", H.cfg.state_file);
+        free(buf);
+        fclose(f);
+        return STATE_LOAD_ERROR;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    yyjson_doc *doc = yyjson_read(buf, n, 0);
+    free(buf);
+    if (!doc) {
+        fprintf(stderr, "[FLEET] state-file is not valid JSON: %s\n",
+                H.cfg.state_file);
+        return STATE_LOAD_ERROR;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *ver = (root && yyjson_is_obj(root))
+                          ? yyjson_obj_get(root, "v") : NULL;
+    if (!ver || !yyjson_is_uint(ver) ||
+        yyjson_get_uint(ver) != STATE_FILE_VERSION) {
+        fprintf(stderr, "[FLEET] state-file: missing or unsupported "
+                "version: %s\n", H.cfg.state_file);
+        yyjson_doc_free(doc);
+        return STATE_LOAD_ERROR;
+    }
+
+    /* flight sheets */
+    yyjson_val *fl = yyjson_obj_get(root, "flights");
+    if (fl && yyjson_is_arr(fl)) {
+        size_t cnt = yyjson_arr_size(fl);
+        for (size_t i = 0; i < cnt; ++i) {
+            yyjson_val *o = yyjson_arr_get(fl, i);
+            if (!o || !yyjson_is_obj(o)) continue;
+            flight_sheet_t fs;
+            if (!state_parse_sheet(o, &fs)) continue;
+            if (H.flight_count >= FLEET_HUB_FLIGHTS_MAX) {
+                fprintf(stderr, "[FLEET] state-file: flight store full "
+                        "(max %u), rest skipped\n", FLEET_HUB_FLIGHTS_MAX);
+                break;
+            }
+            H.flights[H.flight_count++] = fs;
+        }
+    }
+
+    /* pins */
+    yyjson_val *pm = yyjson_obj_get(root, "pins");
+    if (pm && yyjson_is_obj(pm)) {
+        size_t idx, max;
+        yyjson_val *k, *v;
+        yyjson_obj_foreach(pm, idx, max, k, v) {
+            if (!yyjson_is_str(k) || yyjson_get_len(k) != 32 ||
+                !yyjson_is_str(v) || yyjson_get_len(v) == 0 ||
+                yyjson_get_len(v) >= FLEET_NAME_MAX)
+                continue;
+            char hex[33];
+            memcpy(hex, yyjson_get_str(k), 32);
+            hex[32] = '\0';
+            uint8_t id[FLEET_NODE_ID_LEN];
+            if (fleet_hex_to_id(hex, id) != FLEET_OK) continue;
+            char name[FLEET_NAME_MAX];
+            size_t l = yyjson_get_len(v);
+            memcpy(name, yyjson_get_str(v), l);
+            name[l] = '\0';
+            pin_set(id, name);
+        }
+    }
+
+    /* remembered rigs (full telemetry; displayed offline until re-seen) */
+    yyjson_val *ra = yyjson_obj_get(root, "rigs");
+    if (ra && yyjson_is_arr(ra)) {
+        uint64_t now = mono_ms();
+        size_t cnt = yyjson_arr_size(ra);
+        for (size_t i = 0; i < cnt; ++i) {
+            yyjson_val *o = yyjson_arr_get(ra, i);
+            if (!o || !yyjson_is_obj(o)) continue;
+            size_t jl = 0;
+            char *js = yyjson_val_write(o, 0, &jl);
+            if (!js) continue;
+            fleet_telemetry_t t;
+            int rc = fleet_telemetry_from_json(js, jl, &t);
+            free(js);
+            if (rc != FLEET_OK) {
+                fprintf(stderr, "[FLEET] state-file: skipping malformed "
+                        "rig entry\n");
+                continue;
+            }
+            if (node_find(t.node_id)) continue;
+            node_slot_t *slot = NULL;
+            for (size_t k = 0; k < FLEET_HUB_MAX_NODES; ++k) {
+                if (!H.nodes[k].used) { slot = &H.nodes[k]; break; }
+            }
+            if (!slot) {
+                fprintf(stderr, "[FLEET] state-file: rig registry full "
+                        "(max %u), rest skipped\n", FLEET_HUB_MAX_NODES);
+                break;
+            }
+            memset(slot, 0, sizeof *slot);
+            slot->used = true;
+            slot->remembered = true;
+            slot->tele = t;
+            slot->tele.flight[0] = '\0'; /* transient switch marker */
+            slot->last_ms = (now > H.offline_ms)
+                                ? now - H.offline_ms - 1 : 0;
+        }
+    }
+
+    /* admin password hash (never load or persist plaintext passwords) */
+    yyjson_val *adm = yyjson_obj_get(root, "admin");
+    if (adm && yyjson_is_obj(adm)) {
+        yyjson_val *sv = yyjson_obj_get(adm, "salt");
+        yyjson_val *hv = yyjson_obj_get(adm, "hash");
+        if (sv && yyjson_is_str(sv) && yyjson_get_len(sv) == 32 &&
+            hv && yyjson_is_str(hv) && yyjson_get_len(hv) == 64) {
+            char shex[33], hhex[65];
+            memcpy(shex, yyjson_get_str(sv), 32);
+            shex[32] = '\0';
+            memcpy(hhex, yyjson_get_str(hv), 64);
+            hhex[64] = '\0';
+            if (fleet_hex_to_id(shex, H.admin_salt) == FLEET_OK &&
+                hex32_decode(hhex, H.admin_hash) == 0) {
+                memcpy(H.admin_salt_hex, shex, 33);
+                memcpy(H.admin_hash_hex, hhex, 65);
+                H.admin_ready = true;
+                yyjson_val *dv = yyjson_obj_get(adm, "default");
+                bool has_legacy_pw = yyjson_obj_get(adm, "pw") != NULL ||
+                                     yyjson_obj_get(adm, "initial_pw") != NULL;
+                if (dv && yyjson_is_bool(dv))
+                    H.admin_is_default = yyjson_get_bool(dv);
+                else if (yyjson_obj_get(adm, "initial_pw"))
+                    H.admin_is_default = true;
+                if (has_legacy_pw) {
+                    H.state_dirty = true;
+                    if (!H.admin_is_default)
+                        fprintf(stderr,
+                                "[FLEET] WARNING: migrated legacy admin state "
+                                "(removed plaintext password). Rotate any "
+                                "password previously recorded in logs or backups.\n");
+                }
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+    if (getenv("FLEET_HUB_DEBUG"))
+        fprintf(stderr, "[HUBDBG] loaded state from %s: %u flight(s)\n",
+                H.cfg.state_file, H.flight_count);
+    return STATE_LOAD_OK;
+}
+
+/* Atomic save (tmp + rename) of the full state object on change. Returns true
+ * on success (or when state persistence is disabled). */
+static bool state_save(void)
+{
+    if (!H.cfg.state_file[0] || !H.state_dirty) return true;
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    int oom = 0;
+    if (!yyjson_mut_obj_add_uint(doc, root, "v", STATE_FILE_VERSION))
+        oom = 1;
+    yyjson_mut_val *fl = NULL;
+    if (!oom) {
+        fl = yyjson_mut_obj_add_arr(doc, root, "flights");
+        if (!fl) oom = 1;
+    }
+    for (uint32_t i = 0; i < H.flight_count && !oom; ++i) {
+        const flight_sheet_t *s = &H.flights[i];
+        yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, fl);
+        if (!o) { oom = 1; break; }
+        oom = !yyjson_mut_obj_add_strn(doc, o, "name", s->name,
+                                       strlen(s->name)) ||
+              !yyjson_mut_obj_add_strn(doc, o, "algo", s->algo,
+                                       strlen(s->algo)) ||
+              !yyjson_mut_obj_add_strn(doc, o, "url", s->url,
+                                       strlen(s->url)) ||
+              !yyjson_mut_obj_add_strn(doc, o, "user", s->user,
+                                       strlen(s->user)) ||
+              !yyjson_mut_obj_add_strn(doc, o, "pass", s->pass,
+                                       strlen(s->pass));
+        if (!oom && s->cpu_only)
+            oom = !yyjson_mut_obj_add_bool(doc, o, "cpu_only", true);
+        if (!oom && s->dual_algo[0]) {
+            yyjson_mut_val *d = yyjson_mut_obj_add_obj(doc, o, "dual");
+            oom = !d ||
+                  !yyjson_mut_obj_add_strn(doc, d, "algo", s->dual_algo,
+                                           strlen(s->dual_algo)) ||
+                  !yyjson_mut_obj_add_strn(doc, d, "url", s->dual_url,
+                                           strlen(s->dual_url)) ||
+                  !yyjson_mut_obj_add_strn(doc, d, "user", s->dual_user,
+                                           strlen(s->dual_user)) ||
+                  !yyjson_mut_obj_add_strn(doc, d, "pass", s->dual_pass,
+                                           strlen(s->dual_pass));
+        }
+        if (!oom && s->cpu_algo[0]) {
+            yyjson_mut_val *p = yyjson_mut_obj_add_obj(doc, o, "cpu");
+            oom = !p ||
+                  !yyjson_mut_obj_add_strn(doc, p, "algo", s->cpu_algo,
+                                           strlen(s->cpu_algo)) ||
+                  !yyjson_mut_obj_add_strn(doc, p, "url", s->cpu_url,
+                                           strlen(s->cpu_url)) ||
+                  !yyjson_mut_obj_add_strn(doc, p, "user", s->cpu_user,
+                                           strlen(s->cpu_user)) ||
+                  !yyjson_mut_obj_add_strn(doc, p, "pass", s->cpu_pass,
+                                           strlen(s->cpu_pass));
+        } else if (!oom && s->cpu_explicit && !s->cpu_only) {
+            oom = !yyjson_mut_obj_add_null(doc, o, "cpu");
+        }
+    }
+
+    yyjson_mut_val *pm = NULL;
+    if (!oom) {
+        pm = yyjson_mut_obj_add_obj(doc, root, "pins");
+        if (!pm) oom = 1;
+    }
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES && !oom; ++i) {
+        const pin_slot_t *p = &H.pins[i];
+        if (!p->used || !p->name[0]) continue;
+        /* key_hex lives in the persistent pin slot (yyjson keys are
+         * referenced, not copied; the doc is written before this stack
+         * frame ends) */
+        oom = !yyjson_mut_obj_add_strn(doc, pm, p->key_hex, p->name,
+                                       strlen(p->name));
+    }
+
+    yyjson_mut_val *ra = NULL;
+    if (!oom) {
+        ra = yyjson_mut_obj_add_arr(doc, root, "rigs");
+        if (!ra) oom = 1;
+    }
+    char *tbuf = oom ? NULL : malloc(FLEET_MAX_JSON);
+    if (!oom && !tbuf) oom = 1;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES && !oom; ++i) {
+        const node_slot_t *ns = &H.nodes[i];
+        if (!ns->used) continue;
+        size_t tl = 0;
+        if (fleet_telemetry_to_json(&ns->tele, tbuf, FLEET_MAX_JSON,
+                                    &tl) != FLEET_OK)
+            continue;
+        yyjson_mut_val *rv = yyjson_mut_rawcpy(doc, tbuf);
+        if (!rv || !yyjson_mut_arr_add_val(ra, rv)) oom = 1;
+    }
+    free(tbuf);
+
+    if (!oom && H.admin_ready) {
+        yyjson_mut_val *adm = yyjson_mut_obj_add_obj(doc, root, "admin");
+        oom = !adm ||
+              !yyjson_mut_obj_add_strn(doc, adm, "salt", H.admin_salt_hex,
+                                       strlen(H.admin_salt_hex)) ||
+              !yyjson_mut_obj_add_strn(doc, adm, "hash", H.admin_hash_hex,
+                                       strlen(H.admin_hash_hex)) ||
+              !yyjson_mut_obj_add_bool(doc, adm, "default", H.admin_is_default);
+    }
+
+    bool ok = false;
+    if (!oom) {
+        size_t len = 0;
+        char *json = yyjson_mut_write(doc, 0, &len);
+        if (json) {
+            char tmp[300];
+            if (snprintf(tmp, sizeof tmp, "%s.tmp",
+                         H.cfg.state_file) < (int)sizeof tmp) {
+                FILE *f = fopen(tmp, "wb");
+                if (f) {
+                    (void)fchmod(fileno(f), 0600);
+                    size_t off = 0;
+                    while (off < len) {
+                        size_t w = fwrite(json + off, 1, len - off, f);
+                        if (w == 0) break;
+                        off += w;
+                    }
+                    bool wrote = off == len && fputc('\n', f) != EOF;
+                    if (fclose(f) != 0) wrote = false;
+                    if (wrote && rename(tmp, H.cfg.state_file) == 0)
+                        ok = true;
+                    else
+                        unlink(tmp);
+                }
+            }
+            free(json);
+        }
+    }
+    yyjson_mut_doc_free(doc);
+    if (ok) H.state_dirty = false;
+    else fprintf(stderr, "[FLEET] state-file save FAILED: %s\n",
+                 H.cfg.state_file);
+    return ok;
+}
+
+/* Fill a wire set_flight command from a sheet. cmd_id == 0 is the synthetic
+ * "pinned sheet" command; queued commands use >= 1. */
+static void flight_cmd_from_sheet(fleet_cmd_t *d, const flight_sheet_t *fs,
+                                  uint64_t cmd_id)
+{
+    memset(d, 0, sizeof *d);
+    d->type = FLEET_CMD_SET_FLIGHT;
+    d->cmd_id = cmd_id;
+    d->gpu_id = FLEET_CMD_ALL_GPUS;
+    snprintf(d->flight_name, sizeof d->flight_name, "%s", fs->name);
+    snprintf(d->flight_algo, sizeof d->flight_algo, "%s", fs->algo);
+    snprintf(d->pool_url, sizeof d->pool_url, "%s", fs->url);
+    snprintf(d->pool_user, sizeof d->pool_user, "%s", fs->user);
+    snprintf(d->flight_pass, sizeof d->flight_pass, "%s", fs->pass);
+    d->flight_cpu_only = fs->cpu_only;
+    d->flight_cpu_set = fs->cpu_explicit;
+    snprintf(d->flight_dual_algo, sizeof d->flight_dual_algo, "%s",
+             fs->dual_algo);
+    snprintf(d->flight_dual_url, sizeof d->flight_dual_url, "%s", fs->dual_url);
+    snprintf(d->flight_dual_user, sizeof d->flight_dual_user, "%s",
+             fs->dual_user);
+    snprintf(d->flight_dual_pass, sizeof d->flight_dual_pass, "%s",
+             fs->dual_pass);
+    snprintf(d->flight_cpu_algo, sizeof d->flight_cpu_algo, "%s",
+             fs->cpu_algo);
+    snprintf(d->flight_cpu_url, sizeof d->flight_cpu_url, "%s", fs->cpu_url);
+    snprintf(d->flight_cpu_user, sizeof d->flight_cpu_user, "%s",
+             fs->cpu_user);
+    snprintf(d->flight_cpu_pass, sizeof d->flight_cpu_pass, "%s",
+             fs->cpu_pass);
+}
+
+/* POST /api/v1/rig/pin {"id":"<hex>","name":"<sheet>"|""} — pin a stored
+ * sheet to a registered rig (empty/null name unpins). */
+/* Verify worker HMAC for /heartbeat and /rig/pin/check.
+ * Proxied requests under --read-only-proxy require HMAC even when the hub
+ * uses --fleet-no-auth on the LAN (rejecting with 403 if no secret is set).
+ * Returns true if authorized and sets *sign_key (NULL when unsigned). */
+static bool verify_worker_sig(const conn_t *c, const char *body, size_t blen,
+                              const uint8_t **sign_key)
+{
+    *sign_key = NULL;
+    bool proxied_ro = H.cfg.read_only_proxy && c->have_xff;
+    if (H.cfg.no_auth && !proxied_ro) return true;
+    if (proxied_ro && H.cfg.no_auth && !H.cfg.have_worker_secret) return false;
+
+    uint8_t sig[FLEET_HMAC_LEN];
+    if (!c->have_sig || hex32_decode(c->sig, sig) != 0) return false;
+    if (H.cfg.have_secret &&
+        fleet_verify_envelope(H.cfg.keys.worker, body, blen, sig)) {
+        *sign_key = H.cfg.keys.worker;
+        return true;
+    }
+    if (H.cfg.have_worker_secret &&
+        fleet_verify_envelope(H.cfg.worker_keys.worker, body, blen, sig)) {
+        *sign_key = H.cfg.worker_keys.worker;
+        return true;
+    }
+    return false;
+}
+
+static void h_rig_pin(conn_t *c, const char *body, size_t blen)
+{
+    static const char err_bad[] = "{\"error\":\"bad_request\"}";
+    static const char err_rig[] = "{\"error\":\"unknown_rig\"}";
+    static const char err_flight[] = "{\"error\":\"unknown_flight\"}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED), NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    char hex[2 * FLEET_NODE_ID_LEN + 1];
+    char name[FLEET_NAME_MAX];
+    name[0] = '\0';
+    bool ok = root && yyjson_is_obj(root) &&
+              jreq_str(root, "id", hex, sizeof hex) &&
+              strlen(hex) == 2 * FLEET_NODE_ID_LEN;
+    if (ok) {
+        yyjson_val *nv = yyjson_obj_get(root, "name");
+        if (nv && !yyjson_is_null(nv)) {
+            if (!yyjson_is_str(nv) ||
+                yyjson_get_len(nv) >= sizeof name) {
+                ok = false;
+            } else {
+                size_t l = yyjson_get_len(nv);
+                memcpy(name, yyjson_get_str(nv), l);
+                name[l] = '\0';
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (!ok || fleet_hex_to_id(hex, id) != FLEET_OK) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    if (!node_find(id)) {
+        respond(c, 404, CT_JSON, err_rig, strlen(err_rig), NULL);
+        return;
+    }
+    if (name[0] && !flight_find(name)) {
+        respond(c, 404, CT_JSON, err_flight, strlen(err_flight), NULL);
+        return;
+    }
+    if (!pin_set(id, name)) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    { node_slot_t *ns = node_find(id); if (ns) ns->pin_override = false; }
+    H.state_dirty = true;
+    state_save();
+    static const char ok_body[] = "{\"ok\":true}";
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, NULL);
+}
+
+/* POST /api/v1/rig/pin/check {"v":1,"id":"<hex>"} — worker-authenticated
+ * pinned-sheet lookup (same X-Fleet-Sig envelope as heartbeat requests).
+ * Returns a signed {"v":1,"cmds":[...]} with one id=0 set_flight command
+ * when the node has a valid pinned sheet, else an empty cmds list. */
+static void h_pin_check(conn_t *c, const char *body, size_t blen)
+{
+    static const char err_bad[] = "{\"error\":\"bad_request\"}";
+    const uint8_t *sign_key = NULL;
+    if (!verify_worker_sig(c, body, blen, &sign_key)) {
+        respond(c, 403, CT_JSON, ERR403, strlen(ERR403), NULL);
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    char hex[2 * FLEET_NODE_ID_LEN + 1];
+    bool ok = root && yyjson_is_obj(root) &&
+              jreq_str(root, "id", hex, sizeof hex) &&
+              strlen(hex) == 2 * FLEET_NODE_ID_LEN;
+    yyjson_doc_free(doc);
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (!ok || fleet_hex_to_id(hex, id) != FLEET_OK) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    fleet_cmd_t pin;
+    node_slot_t *ns = node_find(id);
+    const char *pname = (ns && ns->pin_override) ? NULL : pin_get(id);
+    const flight_sheet_t *fs = pname ? flight_find(pname) : NULL;
+    if (fs) flight_cmd_from_sheet(&pin, fs, 0);
+    static char buf[FLEET_MAX_JSON];
+    size_t olen = 0;
+    if (fleet_cmds_to_json(fs ? &pin : NULL, fs ? 1 : 0, buf, sizeof buf,
+                           &olen) != FLEET_OK) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    char extra[128];
+    if (!sign_key) {
+        extra[0] = '\0';
+    } else {
+        uint8_t sig[FLEET_HMAC_LEN];
+        char sh[65];
+        fleet_sign_envelope(sign_key, buf, olen, sig);
+        hex32_encode(sig, sh);
+        snprintf(extra, sizeof extra, "X-Fleet-Sig: %s\r\n", sh);
+    }
+    respond(c, 200, CT_JSON, buf, olen, extra);
+}
+
+/* GET /api/v1/flights */
+static void sanitize_user(const char *in, char *out, size_t cap)
+{
+    const char *dot = strchr(in, '.');
+    if (dot && dot[1])
+        snprintf(out, cap, "demo-wallet.%s", dot + 1);
+    else
+        snprintf(out, cap, "demo-wallet");
+}
+
+static void h_flights_get(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_uint(doc, root, "count", H.flight_count);
+    yyjson_mut_val *arr = yyjson_mut_obj_add_arr(doc, root, "sheets");
+    const bool ro = H.cfg.read_only_proxy && c->have_xff;
+    if (arr) {
+        for (uint32_t i = 0; i < H.flight_count; ++i) {
+            const flight_sheet_t *s = &H.flights[i];
+            yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
+            if (!o) goto oom;
+            char ubuf[FLEET_STR_MAX];
+            const char *u = s->user;
+            const char *pw = ro ? "x" : s->pass;
+            if (ro) { sanitize_user(s->user, ubuf, sizeof ubuf); u = ubuf; }
+            yyjson_mut_obj_add_strn(doc, o, "name", s->name,
+                                    strlen(s->name));
+            yyjson_mut_obj_add_strn(doc, o, "algo", s->algo,
+                                    strlen(s->algo));
+            yyjson_mut_obj_add_strn(doc, o, "url", s->url, strlen(s->url));
+            yyjson_mut_obj_add_strncpy(doc, o, "user", u, strlen(u));
+            yyjson_mut_obj_add_strn(doc, o, "pass", pw, strlen(pw));
+            if (s->cpu_only)
+                yyjson_mut_obj_add_bool(doc, o, "cpu_only", true);
+            if (s->dual_algo[0]) {
+                yyjson_mut_val *d = yyjson_mut_obj_add_obj(doc, o, "dual");
+                if (!d) goto oom;
+                char dubuf[FLEET_STR_MAX];
+                const char *du = s->dual_user;
+                const char *dpw = ro ? "x" : s->dual_pass;
+                if (ro) { sanitize_user(s->dual_user, dubuf, sizeof dubuf); du = dubuf; }
+                yyjson_mut_obj_add_strn(doc, d, "algo", s->dual_algo,
+                                        strlen(s->dual_algo));
+                yyjson_mut_obj_add_strn(doc, d, "url", s->dual_url,
+                                        strlen(s->dual_url));
+                yyjson_mut_obj_add_strncpy(doc, d, "user", du, strlen(du));
+                yyjson_mut_obj_add_strn(doc, d, "pass", dpw, strlen(dpw));
+            }
+            if (s->cpu_algo[0]) {
+                yyjson_mut_val *p = yyjson_mut_obj_add_obj(doc, o, "cpu");
+                if (!p) goto oom;
+                char cubuf[FLEET_STR_MAX];
+                const char *cu = s->cpu_user;
+                const char *cpw = ro ? "x" : s->cpu_pass;
+                if (ro) { sanitize_user(s->cpu_user, cubuf, sizeof cubuf); cu = cubuf; }
+                yyjson_mut_obj_add_strn(doc, p, "algo", s->cpu_algo,
+                                        strlen(s->cpu_algo));
+                yyjson_mut_obj_add_strn(doc, p, "url", s->cpu_url,
+                                        strlen(s->cpu_url));
+                yyjson_mut_obj_add_strncpy(doc, p, "user", cu, strlen(cu));
+                yyjson_mut_obj_add_strn(doc, p, "pass", cpw, strlen(cpw));
+            } else if (s->cpu_explicit && !s->cpu_only) {
+                yyjson_mut_obj_add_null(doc, o, "cpu");
+            }
+        }
+    } else {
+        goto oom;
+    }
+
+    {
+        size_t len = 0;
+        char *s = yyjson_mut_write(doc, 0, &len);
+        if (!s) goto oom;
+        respond(c, 200, CT_JSON, s, len, NULL);
+        free(s);
+    }
+    yyjson_mut_doc_free(doc);
+    return;
+
+oom:
+    yyjson_mut_doc_free(doc);
+    respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+}
+
+/* POST /api/v1/flights — upsert {name, algo, url, user, pass?}.
+ * `algo` is validated against the build-time coin table (fleet_coins.h)
+ * so a typo never reaches a rig (plan §2.4). */
+static void h_flights_post(conn_t *c, const char *body, size_t blen)
+{
+    static const char err_bad[]  = "{\"error\":\"bad_request\"}";
+    static const char err_algo[] = "{\"error\":\"unknown_algo\"}";
+    static const char err_full[] = "{\"error\":\"store_full\"}";
+    static const char err_name[] = "{\"error\":\"bad_name\"}";
+    static const char err_dual[] = "{\"error\":\"invalid_dual\"}";
+    static const char err_cpu[]  = "{\"error\":\"invalid_cpu\"}";
+    static const char err_combo[] = "{\"error\":\"invalid_combo\"}";
+
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED), NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+
+    flight_sheet_t s;
+    memset(&s, 0, sizeof s);
+    int rc = 0;
+    const char *err = err_bad;
+    do {
+        if (!jreq_str(root, "name", s.name, sizeof s.name) ||
+            !jreq_str(root, "algo", s.algo, sizeof s.algo) ||
+            !jreq_str(root, "url", s.url, sizeof s.url) ||
+            !jreq_str(root, "user", s.user, sizeof s.user)) {
+            rc = 400;
+            break;
+        }
+        /* pass is optional ("" default) */
+        {
+            yyjson_val *pv = yyjson_obj_get(root, "pass");
+            size_t l;
+            if (pv && yyjson_is_str(pv) &&
+                (l = yyjson_get_len(pv)) < sizeof s.pass) {
+                memcpy(s.pass, yyjson_get_str(pv), l);
+                s.pass[l] = '\0';
+            } else if (pv) {
+                rc = 400;
+                break;
+            }
+        }
+        if (!s.name[0]) { rc = 400; err = err_name; break; }
+        yyjson_val *cov = yyjson_obj_get(root, "cpu_only");
+        if (cov) {
+            if (!yyjson_is_bool(cov)) break;
+            s.cpu_only = yyjson_get_bool(cov);
+        }
+        bool has_dual = false;
+        if (!flight_role_from_json(root, "dual", s.dual_algo,
+                                   sizeof s.dual_algo, s.dual_url,
+                                   sizeof s.dual_url, s.dual_user,
+                                   sizeof s.dual_user, s.dual_pass,
+                                   sizeof s.dual_pass, &has_dual) ||
+            !flight_cpu_from_json(root, &s)) {
+            rc = 400;
+            break;
+        }
+        const char *why = flight_check_sheet(&s);
+        if (why) {
+            rc = 400;
+            if (!strcmp(why, "unknown_algo")) err = err_algo;
+            else if (!strcmp(why, "invalid_dual")) err = err_dual;
+            else if (!strcmp(why, "invalid_cpu")) err = err_cpu;
+            else if (!strcmp(why, "invalid_combo")) err = err_combo;
+            break;
+        }
+
+        /* upsert by name */
+        flight_sheet_t *old = flight_find(s.name);
+        if (old) {
+            *old = s;
+        } else if (H.flight_count < FLEET_HUB_FLIGHTS_MAX) {
+            H.flights[H.flight_count++] = s;
+        } else {
+            rc = 400;
+            err = err_full;
+            break;
+        }
+        H.state_dirty = true;
+        state_save();
+    } while (0);
+    yyjson_doc_free(doc);
+
+    if (rc != 0) {
+        respond(c, rc, CT_JSON, err, strlen(err), NULL);
+        return;
+    }
+
+    char out[64];
+    int ol = snprintf(out, sizeof out,
+                      "{\"ok\":true,\"count\":%u}", H.flight_count);
+    respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
+/* --------------------------------------------------------- route handlers */
+
+static void h_heartbeat(conn_t *c, const char *body, size_t blen)
+{
+    /* auth BEFORE parse: tampered/unsigned payloads are rejected before
+     * any JSON work (plan §1.7, "dropped silently before JSON parsing") */
+    const uint8_t *sign_key = NULL;
+    if (!verify_worker_sig(c, body, blen, &sign_key)) {
+        respond(c, 403, CT_JSON, ERR403, strlen(ERR403), NULL);
+        return;
+    }
+
+    fleet_telemetry_t tele;
+    int rc = fleet_telemetry_from_json(body, blen, &tele);
+    if (rc != FLEET_OK) {
+        respond(c, 400, CT_JSON, ERR400, strlen(ERR400), NULL);
+        return;
+    }
+
+    /* replay protection in BOTH modes (dead-CMOS-safe: mono_seq only) */
+    if (!fleet_replay_check(&H.replay, tele.node_id, tele.mono_seq)) {
+        respond(c, 403, CT_JSON, ERR403, strlen(ERR403), NULL);
+        return;
+    }
+
+    node_slot_t *n = node_upsert(&tele);
+    if (!H.cfg.standalone) {
+        if (!memcmp(tele.node_id, H.cfg.local_id, FLEET_NODE_ID_LEN))
+            atomic_store(&local_seen, true);
+        else atomic_store(&peer_seen, true);
+    }
+
+    /* drain the node's pending command queue into the response:
+     * compact qcmd_t slots materialize into full wire fleet_cmd_t
+     * entries (set_flight pulls its strings from the order-time
+     * snapshot ring H.resolved[]) */
+    fleet_cmd_t drained[CMDQ_CAP + 1];
+    uint32_t dn = n->qc < CMDQ_CAP ? n->qc : CMDQ_CAP;
+    if (getenv("FLEET_HUB_DEBUG"))
+        fprintf(stderr, "[HUBDBG] hb host=%s beats=%llu qc=%u dn=%u\n",
+                tele.hostname, (unsigned long long)n->beats, n->qc, dn);
+    for (uint32_t i = 0; i < dn; ++i) {
+        const qcmd_t *qs = &n->q[(n->qh + i) % CMDQ_CAP];
+        fleet_cmd_t *d = &drained[i];
+        memset(d, 0, sizeof *d);
+        d->type = (fleet_cmd_type_t)qs->type;
+        d->cmd_id = qs->cmd_id;
+        d->gpu_id = qs->gpu_id;
+        d->core_lock = qs->core_lock;
+        d->mem_lock = qs->mem_lock;
+        d->core_off = qs->core_off;
+        d->mem_off = qs->mem_off;
+        d->fan_pct = qs->fan_pct;
+        d->power_limit_w = qs->power_limit_w;
+        d->enable = qs->enable != 0;
+        if (qs->type == FLEET_CMD_SET_FLIGHT &&
+            qs->flight_slot < 32u) {
+            flight_cmd_from_sheet(d, &H.resolved[qs->flight_slot],
+                                  qs->cmd_id);
+        } else if (qs->type == FLEET_CMD_SET_POOL) {
+            snprintf(d->pool_url, sizeof d->pool_url, "%s", qs->url);
+            snprintf(d->pool_user, sizeof d->pool_user, "%s", qs->user);
+        }
+    }
+    uint32_t qd = dn; /* queued commands drained; pin is synthetic only */
+    /* Declarative pinned sheet: appended every heartbeat as synthetic
+     * cmd_id=0 so live pin changes reconcile without a queue entry. */
+    {
+        const char *pn = n->pin_override ? NULL : pin_get(tele.node_id);
+        const flight_sheet_t *pfs = pn ? flight_find(pn) : NULL;
+        if (pfs && dn < CMDQ_CAP + 1) flight_cmd_from_sheet(&drained[dn++], pfs, 0);
+    }
+    n->qh = (n->qh + qd) % CMDQ_CAP;
+    n->qc -= qd;
+
+    static char buf[FLEET_MAX_JSON];
+    size_t olen = 0;
+    if (fleet_cmds_to_json(drained, dn, buf, sizeof buf, &olen) != FLEET_OK) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+
+    /* Include the responding embedded hub and sequence in the signed
+     * response, so a handover probe cannot accept a stale empty command list. */
+    if (!H.cfg.standalone && !H.cfg.no_auth && olen && buf[olen-1] == '}') {
+        char id[33];
+        fleet_id_to_hex(H.cfg.local_id, id);
+        int len = snprintf(buf + olen - 1, sizeof buf - olen + 1,
+                           ",\"hub\":\"%s\",\"ack\":%llu}", id,
+                           (unsigned long long)tele.mono_seq);
+        if (len < 0 || (size_t)len >= sizeof buf - olen + 1) {
+            respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+            return;
+        }
+        olen += (size_t)len - 1;
+    }
+    char extra[128];
+    if (!sign_key) {
+        extra[0] = '\0';
+    } else {
+        uint8_t sig[FLEET_HMAC_LEN];
+        char hex[65];
+        fleet_sign_envelope(sign_key, buf, olen, sig);
+        hex32_encode(sig, hex);
+        snprintf(extra, sizeof extra, "X-Fleet-Sig: %s\r\n", hex);
+    }
+    respond(c, 200, CT_JSON, buf, olen, extra);
+}
+
+typedef struct {
+    char algo[FLEET_NAME_MAX];
+    uint64_t hs;
+    double w;
+    unsigned rigs, online;
+} algo_sum_t;
+enum { ALGO_SUM_CAP = 64 };
+
+static algo_sum_t *algo_bucket(algo_sum_t *asum, size_t *n, const char *tag)
+{
+    size_t i = 0;
+    while (i < *n && strcmp(asum[i].algo, tag) != 0) ++i;
+    if (i == *n) {
+        if (*n >= ALGO_SUM_CAP) return NULL;
+        memset(&asum[i], 0, sizeof asum[i]);
+        snprintf(asum[i].algo, sizeof asum[i].algo, "%s", tag);
+        (*n)++;
+    }
+    return &asum[i];
+}
+
+static void h_fleet(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+
+    algo_sum_t asum[ALGO_SUM_CAP];
+    size_t asum_n = 0;
+
+    unsigned n_online = 0, n_stale = 0, n_offline = 0, n_used = 0;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+        const node_slot_t *s = &H.nodes[i];
+        if (!s->used) continue;
+        n_used++;
+        const char *st = node_status(s);
+        bool online = strcmp(st, "online") == 0;
+        if (online) n_online++;
+        else if (strcmp(st, "stale") == 0) n_stale++;
+        else n_offline++;
+
+        /* Per-coin breakdown: GPU primary coin and independent CPU coin
+         * are separate buckets when the worker reports cpu_algo. Legacy
+         * frames without cpu_algo keep CPU rate folded into the primary. */
+        const char *tag = s->tele.algo[0] ? s->tele.algo : "unknown";
+        algo_sum_t *pb = algo_bucket(asum, &asum_n, tag);
+        if (pb) {
+            pb->rigs++;
+            if (online) {
+                pb->online++;
+                for (uint32_t g = 0; g < s->tele.gpu_count; ++g) {
+                    pb->hs += s->tele.gpus[g].rate_hs;
+                    pb->w += s->tele.gpus[g].power_w;
+                }
+            }
+        }
+        /* Old workers without cpu_algo still get a separate CPU bucket
+         * when they report a CPU hashrate, so CPU work is never credited
+         * to the GPU coin. New workers report the actual CPU coin ticker. */
+        const char *ctag = s->tele.cpu_algo[0] ? s->tele.cpu_algo
+                            : (s->tele.cpu_khs > 0.0 ? "CPU" : NULL);
+        if (ctag) {
+            algo_sum_t *cb = algo_bucket(asum, &asum_n, ctag);
+            if (cb) {
+                if (strcmp(ctag, tag) != 0) cb->rigs++;
+                if (online) {
+                    if (strcmp(ctag, tag) != 0) cb->online++;
+                    cb->hs += (uint64_t)(s->tele.cpu_khs * 1000.0);
+                }
+            }
+        }
+    }
+    /* Busiest coin first; name breaks ties so the order is deterministic. */
+    for (size_t i = 1; i < asum_n; ++i) {
+        algo_sum_t key = asum[i];
+        size_t j = i;
+        while (j > 0 && (asum[j - 1].hs < key.hs ||
+                         (asum[j - 1].hs == key.hs &&
+                          strcmp(asum[j - 1].algo, key.algo) > 0))) {
+            asum[j] = asum[j - 1];
+            j--;
+        }
+        asum[j] = key;
+    }
+
+    yyjson_mut_obj_add_uint(doc, root, "v", FLEET_PROTO_VERSION);
+    yyjson_mut_obj_add_bool(doc, root, "auth_required", !H.cfg.no_auth && !(H.cfg.read_only_proxy && c->have_xff));
+    if (H.cfg.read_only_proxy && c->have_xff)
+        yyjson_mut_obj_add_bool(doc, root, "read_only", true);
+    else {
+        bool admin = auth_admin(c);
+        yyjson_mut_obj_add_bool(doc, root, "admin_unlocked", admin);
+        if (!H.cfg.state_file[0])
+            yyjson_mut_obj_add_bool(doc, root, "ephemeral_state", true);
+        if (H.admin_is_default && H.admin_pw[0])
+            yyjson_mut_obj_add_strn(doc, root, "admin_initial_pw",
+                                    H.admin_pw,
+                                    strlen(H.admin_pw));
+        if (admin) {
+            if (H.cfg.have_worker_secret && H.cfg.worker_secret[0])
+                yyjson_mut_obj_add_strn(doc, root, "worker_secret",
+                                        H.cfg.worker_secret,
+                                        strlen(H.cfg.worker_secret));
+            if (H.cfg.public_url[0])
+                yyjson_mut_obj_add_strn(doc, root, "public_url",
+                                        H.cfg.public_url,
+                                        strlen(H.cfg.public_url));
+        }
+    }
+    yyjson_mut_obj_add_bool(doc, root, "bulk_flights", H.cfg.standalone);
+    yyjson_mut_obj_add_strn(doc, root, "hub_ver", FL_HUB_VERSION,
+                            strlen(FL_HUB_VERSION));
+    yyjson_mut_obj_add_uint(doc, root, "now_ms", H.now_ms);
+    yyjson_mut_obj_add_uint(doc, root, "stale_ms", H.stale_ms);
+    yyjson_mut_obj_add_uint(doc, root, "offline_ms", H.offline_ms);
+    yyjson_mut_obj_add_uint(doc, root, "online", n_online);
+    yyjson_mut_obj_add_uint(doc, root, "stale", n_stale);
+    yyjson_mut_obj_add_uint(doc, root, "offline", n_offline);
+    yyjson_mut_obj_add_uint(doc, root, "nodes", n_used);
+
+    yyjson_mut_val *rigs = yyjson_mut_obj_add_arr(doc, root, "rigs");
+    if (!rigs) goto oom;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+        const node_slot_t *s = &H.nodes[i];
+        if (!s->used) continue;
+
+        yyjson_mut_val *r = yyjson_mut_arr_add_obj(doc, rigs);
+        if (!r) goto oom;
+        char hex[2 * FLEET_NODE_ID_LEN + 1];
+        fleet_id_to_hex(s->tele.node_id, hex);
+        const char *st = node_status(s);
+
+        /* yyjson's mutable API stores strings BY REFERENCE: a stack buffer
+         * (like `hex`) dangles by the time yyjson_mut_write runs — the
+         * _strncpy variant copies into the doc. Never use _strn with
+         * stack lifetime here (Sprint 3 bug found by the 3-worker gate). */
+        yyjson_mut_obj_add_strncpy(doc, r, "id", hex,
+                                    2 * FLEET_NODE_ID_LEN);
+        yyjson_mut_obj_add_strn(doc, r, "host", s->tele.hostname,
+                                strlen(s->tele.hostname));
+        yyjson_mut_obj_add_strn(doc, r, "os", s->tele.os, strlen(s->tele.os));
+        yyjson_mut_obj_add_strn(doc, r, "ver", s->tele.version,
+                                 strlen(s->tele.version));
+        yyjson_mut_obj_add_strn(doc, r, "algo", s->tele.algo,
+                                strlen(s->tele.algo));
+        yyjson_mut_obj_add_strn(doc, r, "pool", s->tele.pool_url,
+                                strlen(s->tele.pool_url));
+        yyjson_mut_obj_add_uint(doc, r, "up", s->tele.uptime_s);
+        yyjson_mut_obj_add_uint(doc, r, "seq", s->tele.mono_seq);
+        yyjson_mut_obj_add_int(doc, r, "cpu_t", s->tele.cpu_temp);
+        yyjson_mut_obj_add_real(doc, r, "cpu_khs", s->tele.cpu_khs);
+        yyjson_mut_obj_add_strn(doc, r, "cpu_algo", s->tele.cpu_algo,
+                                strlen(s->tele.cpu_algo));
+        if (s->tele.drv[0])
+            yyjson_mut_obj_add_strn(doc, r, "drv", s->tele.drv,
+                                    strlen(s->tele.drv));
+        yyjson_mut_obj_add_uint(doc, r, "beats", s->beats);
+        yyjson_mut_obj_add_uint(doc, r, "ago_ms", H.now_ms - s->last_ms);
+        yyjson_mut_obj_add_strn(doc, r, "status", st, strlen(st));
+        yyjson_mut_obj_add_uint(doc, r, "queued", s->qc);
+        {
+            const char *pn = pin_get(s->tele.node_id);
+            if (pn && flight_find(pn))
+                yyjson_mut_obj_add_strn(doc, r, "pin", pn, strlen(pn));
+        }
+        /* flight-switch marker (§2.4): present only while a rig is
+         * between "switch ordered" and "re-registered" so the UI can
+         * show "switching…" instead of a stale/offline flap. */
+        if (s->tele.flight[0])
+            yyjson_mut_obj_add_strn(doc, r, "flight", s->tele.flight,
+                                    strlen(s->tele.flight));
+
+        yyjson_mut_val *garr = yyjson_mut_obj_add_arr(doc, r, "gpus");
+        if (!garr) goto oom;
+        for (uint32_t g = 0; g < s->tele.gpu_count; ++g) {
+            yyjson_mut_val *gobj = yyjson_mut_arr_add_obj(doc, garr);
+            if (!gobj) goto oom;
+            fleet_gpu_add_to_obj(doc, gobj, &s->tele.gpus[g]);
+        }
+    }
+
+    /* Per-coin split of the online fleet rate: [{"algo","hs","w","rigs",
+     * "online"}], busiest first. Older clients ignore the additive key. */
+    {
+        yyjson_mut_val *arr = yyjson_mut_obj_add_arr(doc, root, "algos");
+        if (!arr) goto oom;
+        for (size_t i = 0; i < asum_n; ++i) {
+            yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
+            if (!o) goto oom;
+            yyjson_mut_obj_add_strncpy(doc, o, "algo", asum[i].algo,
+                                       strlen(asum[i].algo));
+            yyjson_mut_obj_add_uint(doc, o, "hs", asum[i].hs);
+            yyjson_mut_obj_add_real(doc, o, "w", asum[i].w);
+            yyjson_mut_obj_add_uint(doc, o, "rigs", asum[i].rigs);
+            yyjson_mut_obj_add_uint(doc, o, "online", asum[i].online);
+        }
+    }
+
+    /* 15-minute fleet hashrate / watt history ring (oldest first) */
+    {
+        yyjson_mut_val *hist = yyjson_mut_obj_add_obj(doc, root, "hist");
+        if (!hist) goto oom;
+        yyjson_mut_obj_add_uint(doc, hist, "step_ms", FLEET_HIST_INTERVAL_MS);
+        yyjson_mut_val *ha = yyjson_mut_obj_add_arr(doc, hist, "hs");
+        yyjson_mut_val *wa = yyjson_mut_obj_add_arr(doc, hist, "w");
+        if (!ha || !wa) goto oom;
+        uint32_t start = (H.hist_len == FLEET_HIST_SAMPLES) ? H.hist_pos : 0;
+        for (uint32_t i = 0; i < H.hist_len; ++i) {
+            uint32_t idx = (start + i) % FLEET_HIST_SAMPLES;
+            yyjson_mut_arr_add_uint(doc, ha, H.hist_hs[idx]);
+            yyjson_mut_arr_add_real(doc, wa, H.hist_w[idx]);
+        }
+    }
+
+    {
+        size_t len = 0;
+        char *s = yyjson_mut_write(doc, 0, &len);
+        if (!s) goto oom;
+        respond(c, 200, CT_JSON, s, len, NULL);
+        free(s);
+    }
+    yyjson_mut_doc_free(doc);
+    return;
+
+oom:
+    yyjson_mut_doc_free(doc);
+    respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+}
+
+static void h_login(conn_t *c, const char *body, size_t blen)
+{
+    static const char ok_body[] = "{\"ok\":true}";
+    static const char noauth_body[] = "{\"ok\":true,\"note\":\"no-auth mode\"}";
+
+    /* zero-auth mode: no login flow at all (§2.2) */
+    if (H.cfg.no_auth) {
+        respond(c, 200, CT_JSON, noauth_body, sizeof noauth_body - 1, NULL);
+        return;
+    }
+
+    uint32_t ip = client_ip(c);
+    if (rl_blocked(ip)) {
+        respond(c, 429, CT_JSON, ERR429, strlen(ERR429), NULL);
+        return;
+    }
+
+    /* parse {"token": "..."} */
+    char tok[128];
+    bool tok_ok = false;
+    if (blen > 0 && blen <= BODY_MAX) {
+        yyjson_doc *doc = yyjson_read(body, blen, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *tv = yyjson_is_obj(root)
+                                 ? yyjson_obj_get(root, "token")
+                                 : NULL;
+            if (tv && yyjson_is_str(tv) && yyjson_get_len(tv) < sizeof tok) {
+                memcpy(tok, yyjson_get_str(tv), yyjson_get_len(tv));
+                tok[yyjson_get_len(tv)] = '\0';
+                tok_ok = true;
+            }
+            yyjson_doc_free(doc);
+        }
+    }
+    if (!tok_ok) {
+        rl_fail(ip);
+        respond(c, 401, CT_JSON, ERR_BAD_TOKEN, strlen(ERR_BAD_TOKEN), NULL);
+        return;
+    }
+
+    size_t tl = strlen(tok);
+    size_t wl = strlen(H.cfg.web_token);
+    if (tl == 0 || tl != wl || CRYPTO_memcmp(tok, H.cfg.web_token, tl) != 0) {
+        rl_fail(ip);
+        respond(c, 401, CT_JSON, ERR_BAD_TOKEN, strlen(ERR_BAD_TOKEN), NULL);
+        return;
+    }
+
+    rl_reset(ip);
+    uint8_t sid[32];
+    if (RAND_bytes(sid, (int)sizeof sid) != 1) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    session_add(sid, H.now_ms + SESSION_TTL_MS);
+
+    char hex[65];
+    hex32_encode(sid, hex);
+    char extra[256];
+    snprintf(extra, sizeof extra,
+             "Set-Cookie: hooxpu_session=%s; Path=/; HttpOnly; "
+             "SameSite=Strict%s; Max-Age=86400\r\n",
+             hex, conn_is_https(c) ? "; Secure" : "");
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, extra);
+}
+
+static void h_admin_unlock(conn_t *c, const char *body, size_t blen)
+{
+    static const char ok_body[] = "{\"ok\":true}";
+    static const char err_bad[] = "{\"error\":\"Invalid admin password\"}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    uint32_t ip = client_ip(c);
+    if (rl_blocked(ip)) {
+        respond(c, 429, CT_JSON, ERR429, strlen(ERR429), NULL);
+        return;
+    }
+    char pw[128];
+    bool pw_ok = false;
+    bool idle_timeout = false;
+    if (blen > 0 && blen <= BODY_MAX) {
+        yyjson_doc *doc = yyjson_read(body, blen, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *pv = yyjson_is_obj(root)
+                                 ? yyjson_obj_get(root, "password")
+                                 : NULL;
+            if (pv && yyjson_is_str(pv) && yyjson_get_len(pv) < sizeof pw) {
+                memcpy(pw, yyjson_get_str(pv), yyjson_get_len(pv));
+                pw[yyjson_get_len(pv)] = '\0';
+                pw_ok = true;
+            }
+            yyjson_val *iv = yyjson_is_obj(root)
+                                 ? yyjson_obj_get(root, "idle_timeout")
+                                 : NULL;
+            if (iv && yyjson_is_bool(iv))
+                idle_timeout = yyjson_get_bool(iv);
+            yyjson_doc_free(doc);
+        }
+    }
+    if (!pw_ok || !admin_verify_password(pw, strlen(pw))) {
+        OPENSSL_cleanse(pw, sizeof pw);
+        rl_fail(ip);
+        respond(c, 403, CT_JSON, err_bad, sizeof err_bad - 1, NULL);
+        return;
+    }
+    OPENSSL_cleanse(pw, sizeof pw);
+    rl_reset(ip);
+    uint8_t sid[32];
+    if (RAND_bytes(sid, (int)sizeof sid) != 1) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    admin_session_add(sid, H.now_ms + SESSION_TTL_MS, idle_timeout);
+    char hex[65];
+    hex32_encode(sid, hex);
+    char extra[256];
+    snprintf(extra, sizeof extra,
+             "Set-Cookie: hooxpu_admin=%s; Path=/; HttpOnly; "
+             "SameSite=Strict%s; Max-Age=86400\r\n",
+             hex, conn_is_https(c) ? "; Secure" : "");
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, extra);
+}
+
+static void h_admin_lock(conn_t *c)
+{
+    static const char ok_body[] = "{\"ok\":true}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (c->have_cookie) {
+        const char *p = c->cookie;
+        while ((p = strstr(p, "hooxpu_admin=")) != NULL) {
+            p += strlen("hooxpu_admin=");
+            if (strlen(p) >= 64) {
+                char hex[65];
+                memcpy(hex, p, 64);
+                hex[64] = '\0';
+                admin_session_revoke_hex(hex);
+            }
+            p = strchr(p, ';');
+            if (!p) break;
+            p++;
+        }
+    }
+    char extra[160];
+    snprintf(extra, sizeof extra,
+             "Set-Cookie: hooxpu_admin=; Path=/; HttpOnly; "
+             "SameSite=Strict%s; Max-Age=0\r\n",
+             conn_is_https(c) ? "; Secure" : "");
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, extra);
+}
+
+static void h_admin_password(conn_t *c, const char *body, size_t blen)
+{
+    static const char ok_body[] = "{\"ok\":true}";
+    static const char err_bad[] = "{\"error\":\"bad_request\"}";
+    static const char err_short[] = "{\"error\":\"Password must be at least 6 characters\"}";
+    static const char err_cur[] = "{\"error\":\"Current password is incorrect\"}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED), NULL);
+        return;
+    }
+    uint32_t ip = client_ip(c);
+    if (rl_blocked(ip)) {
+        respond(c, 429, CT_JSON, ERR429, strlen(ERR429), NULL);
+        return;
+    }
+    char cur[128], npw[128];
+    bool parsed = false;
+    if (blen > 0 && blen <= BODY_MAX) {
+        yyjson_doc *doc = yyjson_read(body, blen, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            yyjson_val *cv = yyjson_is_obj(root)
+                                 ? yyjson_obj_get(root, "current")
+                                 : NULL;
+            yyjson_val *nv = yyjson_is_obj(root)
+                                 ? yyjson_obj_get(root, "password")
+                                 : NULL;
+            if (cv && yyjson_is_str(cv) && yyjson_get_len(cv) < sizeof cur &&
+                nv && yyjson_is_str(nv) && yyjson_get_len(nv) < sizeof npw) {
+                memcpy(cur, yyjson_get_str(cv), yyjson_get_len(cv));
+                cur[yyjson_get_len(cv)] = '\0';
+                memcpy(npw, yyjson_get_str(nv), yyjson_get_len(nv));
+                npw[yyjson_get_len(nv)] = '\0';
+                parsed = true;
+            }
+            yyjson_doc_free(doc);
+        }
+    }
+    if (!parsed) {
+        OPENSSL_cleanse(cur, sizeof cur);
+        OPENSSL_cleanse(npw, sizeof npw);
+        respond(c, 400, CT_JSON, err_bad, sizeof err_bad - 1, NULL);
+        return;
+    }
+    if (strlen(npw) < 6) {
+        OPENSSL_cleanse(cur, sizeof cur);
+        OPENSSL_cleanse(npw, sizeof npw);
+        respond(c, 400, CT_JSON, err_short, sizeof err_short - 1, NULL);
+        return;
+    }
+    if (!admin_verify_password(cur, strlen(cur))) {
+        OPENSSL_cleanse(cur, sizeof cur);
+        OPENSSL_cleanse(npw, sizeof npw);
+        rl_fail(ip);
+        respond(c, 403, CT_JSON, err_cur, sizeof err_cur - 1, NULL);
+        return;
+    }
+    OPENSSL_cleanse(cur, sizeof cur);
+    rl_reset(ip);
+
+    uint8_t old_salt[16], old_hash[32];
+    char old_salt_hex[33], old_hash_hex[65], old_pw[128];
+    bool old_default = H.admin_is_default;
+    memcpy(old_salt, H.admin_salt, sizeof old_salt);
+    memcpy(old_hash, H.admin_hash, sizeof old_hash);
+    memcpy(old_salt_hex, H.admin_salt_hex, sizeof old_salt_hex);
+    memcpy(old_hash_hex, H.admin_hash_hex, sizeof old_hash_hex);
+    memcpy(old_pw, H.admin_pw, sizeof old_pw);
+
+    if (!admin_set_password(npw, strlen(npw))) {
+        OPENSSL_cleanse(npw, sizeof npw);
+        OPENSSL_cleanse(old_salt, sizeof old_salt);
+        OPENSSL_cleanse(old_hash, sizeof old_hash);
+        OPENSSL_cleanse(old_pw, sizeof old_pw);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    OPENSSL_cleanse(npw, sizeof npw);
+    OPENSSL_cleanse(H.admin_pw, sizeof H.admin_pw);
+    H.admin_is_default = false;
+    if (H.cfg.state_file[0]) {
+        H.state_dirty = true;
+        if (!state_save()) {
+            memcpy(H.admin_salt, old_salt, sizeof old_salt);
+            memcpy(H.admin_hash, old_hash, sizeof old_hash);
+            memcpy(H.admin_salt_hex, old_salt_hex, sizeof old_salt_hex);
+            memcpy(H.admin_hash_hex, old_hash_hex, sizeof old_hash_hex);
+            memcpy(H.admin_pw, old_pw, sizeof old_pw);
+            H.admin_is_default = old_default;
+            H.state_dirty = false;
+            OPENSSL_cleanse(old_salt, sizeof old_salt);
+            OPENSSL_cleanse(old_hash, sizeof old_hash);
+            OPENSSL_cleanse(old_pw, sizeof old_pw);
+            static const char err_save[] =
+                "{\"error\":\"Failed to persist admin password\"}";
+            respond(c, 500, CT_JSON, err_save, sizeof err_save - 1, NULL);
+            return;
+        }
+    }
+    OPENSSL_cleanse(old_salt, sizeof old_salt);
+    OPENSSL_cleanse(old_hash, sizeof old_hash);
+    OPENSSL_cleanse(old_pw, sizeof old_pw);
+
+    /* Keep idle_timeout preference from current session if any, then revoke
+     * all previous admin sessions and issue a fresh 24h cookie. */
+    bool keep_idle = false;
+    if (c->have_cookie) {
+        const char *p = c->cookie;
+        while ((p = strstr(p, "hooxpu_admin=")) != NULL) {
+            p += strlen("hooxpu_admin=");
+            if (strlen(p) >= 64) {
+                char chex[65];
+                uint8_t cid[32];
+                memcpy(chex, p, 64);
+                chex[64] = '\0';
+                if (hex32_decode(chex, cid) == 0) {
+                    for (int i = 0; i < SESSION_CAP; ++i) {
+                        if (H.admin_sessions[i].used &&
+                            CRYPTO_memcmp(H.admin_sessions[i].id, cid, 32) == 0)
+                            keep_idle = H.admin_sessions[i].idle_timeout;
+                    }
+                }
+            }
+            p = strchr(p, ';');
+            if (!p) break;
+            p++;
+        }
+    }
+    memset(H.admin_sessions, 0, sizeof H.admin_sessions);
+    uint8_t sid[32];
+    if (RAND_bytes(sid, (int)sizeof sid) != 1) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    admin_session_add(sid, H.now_ms + SESSION_TTL_MS, keep_idle);
+    char hex[65];
+    hex32_encode(sid, hex);
+    char extra[256];
+    snprintf(extra, sizeof extra,
+             "Set-Cookie: hooxpu_admin=%s; Path=/; HttpOnly; "
+             "SameSite=Strict%s; Max-Age=86400\r\n",
+             hex, conn_is_https(c) ? "; Secure" : "");
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, extra);
+}
+
+static void h_events(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    respond_sse(c);
+}
+
+/* ---- /api/v1/cmd parsing helpers --------------------------------------- */
+
+static bool jopt_int(yyjson_val *o, const char *k, int *out, bool *present)
+{
+    yyjson_val *v = yyjson_obj_get(o, k);
+    if (!v) {
+        *present = false;
+        return true;
+    }
+    if (!yyjson_is_int(v)) return false;
+    int64_t x = yyjson_get_int(v);
+    if (x < INT32_MIN || x > INT32_MAX) return false;
+    *out = (int)x;
+    *present = true;
+    return true;
+}
+
+static bool jreq_int(yyjson_val *o, const char *k, int *out)
+{
+    bool present;
+    return jopt_int(o, k, out, &present) && present;
+}
+
+static bool jreq_str(yyjson_val *o, const char *k, char *dst, size_t cap)
+{
+    yyjson_val *v = yyjson_obj_get(o, k);
+    if (!v || !yyjson_is_str(v)) return false;
+    size_t l = yyjson_get_len(v);
+    if (l >= cap) return false;
+    memcpy(dst, yyjson_get_str(v), l);
+    dst[l] = '\0';
+    return true;
+}
+
+static int cmd_type_from_tag(const char *s, size_t l)
+{
+    if (l == 6 && memcmp(s, "set_oc", 6) == 0) return FLEET_CMD_SET_OC;
+    if (l == 6 && memcmp(s, "gpu_on", 6) == 0) return FLEET_CMD_SET_GPU_ENABLE;
+    if (l == 7 && memcmp(s, "restart", 7) == 0) return FLEET_CMD_RESTART_MINER;
+    if (l == 4 && memcmp(s, "idle", 4) == 0) return FLEET_CMD_IDLE;
+    if (l == 6 && memcmp(s, "reboot", 6) == 0) return FLEET_CMD_REBOOT_HOST;
+    if (l == 8 && memcmp(s, "set_pool", 8) == 0) return FLEET_CMD_SET_POOL;
+    if (l == 4 && memcmp(s, "sync", 4) == 0) return FLEET_CMD_REQUEST_FULL_SYNC;
+    if (l == 10 && memcmp(s, "set_flight", 10) == 0)
+        return FLEET_CMD_SET_FLIGHT;
+    return 0;
+}
+
+/* POST /api/v1/rig/delete {"id":"<node hex>"} — drops a stale/offline rig
+ * from the registry (frees its node slot and any queued commands). An
+ * online rig cannot be removed; stop it or let it expire first. */
+static void h_rig_delete(conn_t *c, const char *body, size_t blen)
+{
+    static const char err_bad[] = "{\"error\":\"bad_request\"}";
+    static const char err_unknown[] = "{\"error\":\"unknown_rig\"}";
+    static const char err_online[] = "{\"error\":\"rig_online\"}";
+    static const char ok_body[] = "{\"deleted\":true}";
+
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED), NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    char hex[2 * FLEET_NODE_ID_LEN + 1];
+    bool ok = root && yyjson_is_obj(root) &&
+              jreq_str(root, "id", hex, sizeof hex) &&
+              strlen(hex) == 2 * FLEET_NODE_ID_LEN;
+    yyjson_doc_free(doc);
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (!ok || fleet_hex_to_id(hex, id) != FLEET_OK) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    node_slot_t *s = node_find(id);
+    if (!s || !s->used) {
+        respond(c, 404, CT_JSON, err_unknown, strlen(err_unknown), NULL);
+        return;
+    }
+    if (strcmp(node_status(s), "online") == 0) {
+        respond(c, 409, CT_JSON, err_online, strlen(err_online), NULL);
+        return;
+    }
+    if (pin_find(id)) pin_set(id, "");
+    memset(s, 0, sizeof *s);
+    H.state_dirty = true;
+    state_save();
+    respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, NULL);
+}
+
+static void h_cmd(conn_t *c, const char *body, size_t blen)
+{
+    bool override_pin = false;
+    static const char err_flight[] = "{\"error\":\"unknown_flight\"}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED), NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond(c, 400, CT_JSON, ERR400, strlen(ERR400), NULL);
+        return;
+    }
+
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, ERR400, strlen(ERR400), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    int rc_code = 0;
+    const char *rc_body = ERR400;
+
+    node_slot_t *targets[FLEET_HUB_MAX_NODES];
+    uint32_t n_targets = 0;
+    unsigned skipped = 0, queued = 0, dropped = 0;
+    bool explicit_targets = false;
+
+    do { /* single-exit error handling block */
+        if (!yyjson_is_obj(root)) break;
+
+        yyjson_val *tagv = yyjson_obj_get(root, "cmd");
+        if (!tagv || !yyjson_is_str(tagv)) break;
+        int type =
+            cmd_type_from_tag(yyjson_get_str(tagv), yyjson_get_len(tagv));
+        if (type == 0) break;
+
+        yyjson_val *nodev = yyjson_obj_get(root, "node");
+        yyjson_val *nodesv = yyjson_obj_get(root, "nodes");
+        if ((nodev && nodesv) || (nodev && !yyjson_is_str(nodev)) ||
+            (nodesv && (!yyjson_is_arr(nodesv) || !yyjson_arr_size(nodesv) ||
+                        yyjson_arr_size(nodesv) > FLEET_HUB_MAX_NODES))) break;
+        yyjson_val *batch = yyjson_obj_get(root, "targets");
+        if (batch && (nodev || nodesv || yyjson_obj_get(root, "gpu") ||
+                      (type != FLEET_CMD_SET_OC && type != FLEET_CMD_SET_GPU_ENABLE) ||
+                      !yyjson_is_arr(batch) || !yyjson_arr_size(batch) ||
+                      yyjson_arr_size(batch) > FLEET_HUB_MAX_NODES)) break;
+        if (type == FLEET_CMD_SET_FLIGHT && !H.cfg.standalone && !nodev &&
+            (!nodesv || yyjson_arr_size(nodesv) != 1)) {
+            rc_code = 409;
+            rc_body = "{\"error\":\"Bulk flights require a dedicated non-mining hooxpu-hub; target one node instead\",\"queued\":0}";
+            break;
+        }
+
+        qcmd_t base;
+        memset(&base, 0, sizeof base);
+        base.type = (uint8_t)type;
+        base.gpu_id = FLEET_CMD_ALL_GPUS;
+
+        bool present;
+        if (!jopt_int(root, "gpu", &base.gpu_id, &present)) break;
+
+        if (type == FLEET_CMD_SET_OC) {
+            if (!jreq_int(root, "cl", &base.core_lock)) break;
+            if (!jreq_int(root, "ml", &base.mem_lock)) break;
+            if (!jreq_int(root, "co", &base.core_off)) break;
+            if (!jreq_int(root, "mo", &base.mem_off)) break;
+            if (!jreq_int(root, "fan", &base.fan_pct)) break;
+            if (!jreq_int(root, "pw", &base.power_limit_w)) break;
+        } else if (type == FLEET_CMD_SET_GPU_ENABLE || type == FLEET_CMD_IDLE) {
+            yyjson_val *on = yyjson_obj_get(root, "on");
+            if (!on || !yyjson_is_bool(on)) break;
+            base.enable = yyjson_get_bool(on) ? 1u : 0u;
+        } else if (type == FLEET_CMD_SET_DUAL_BALANCE) {
+            if (!jreq_str(root, "mode", base.url, sizeof base.url) ||
+                (strcmp(base.url, "balanced") != 0 &&
+                 strcmp(base.url, "primary") != 0 &&
+                 strcmp(base.url, "secondary") != 0)) {
+                break;
+            }
+        } else if (type == FLEET_CMD_SET_POOL) {
+            if (!jreq_str(root, "url", base.url, sizeof base.url))
+                break;
+            if (!jreq_str(root, "user", base.user, sizeof base.user))
+                break;
+        } else if (type == FLEET_CMD_SET_FLIGHT) {
+            yyjson_val *opv = yyjson_obj_get(root, "override_pin");
+            if (opv && yyjson_is_bool(opv)) override_pin = yyjson_get_bool(opv);
+            /* {"cmd":"set_flight","node":...,"name":"<sheet>"} — the
+             * hub resolves the sheet, snapshots the FULL fields into
+             * H.resolved[] at ORDER time and queues only the snapshot
+             * index: the rig receives complete closed-schema fields on
+             * delivery and never depends on hub availability beyond
+             * queue delivery (plan §2.4), while the per-node queue
+             * slots stay compact (15 MB RSS gate). */
+            char sheet[FLEET_NAME_MAX];
+            if (!jreq_str(root, "name", sheet, sizeof sheet)) break;
+            const flight_sheet_t *fs = flight_find(sheet);
+            if (!fs) {
+                yyjson_doc_free(doc);
+                respond(c, 404, CT_JSON, err_flight, strlen(err_flight),
+                        NULL);
+                return;
+            }
+            base.flight_slot =
+                (uint8_t)(H.resolved_wr++ % 32u);
+            H.resolved[base.flight_slot] = *fs;
+        }
+
+        /* target resolution: "node" | "nodes" | entire fleet */
+        /* Resolve the entire selection before enqueueing any GPU. */
+        int devices[FLEET_HUB_MAX_NODES];
+        if (batch) {
+            size_t count = yyjson_arr_size(batch);
+            for (size_t i = 0; i < count; ++i) {
+                yyjson_val *item = yyjson_arr_get(batch, i);
+                char hex[33];
+                uint8_t id[16];
+                int gpu;
+                if (!jreq_str(item, "node", hex, sizeof hex) || strlen(hex) != 32 ||
+                    fleet_hex_to_id(hex, id) != FLEET_OK ||
+                    !jreq_int(item, "gpu", &gpu) || gpu < 0) break;
+                node_slot_t *slot = node_find(id);
+                if (!slot || strcmp(node_status(slot), "online")) break;
+                uint32_t g = 0, needed = 1;
+                while (g < slot->tele.gpu_count && slot->tele.gpus[g].id != gpu) ++g;
+                if (g == slot->tele.gpu_count) break;
+                bool duplicate = false;
+                for (size_t j = 0; j < i; ++j) {
+                    if (targets[j] != slot) continue;
+                    ++needed;
+                    if (devices[j] == gpu) duplicate = true;
+                }
+                if (duplicate || slot->qc + needed > CMDQ_CAP) break;
+                devices[i] = gpu;
+                targets[n_targets++] = slot;
+            }
+            if (n_targets != count) break;
+        } else if (nodev && yyjson_is_str(nodev)) {
+            explicit_targets = true;
+            uint8_t id[FLEET_NODE_ID_LEN];
+            char hex[2 * FLEET_NODE_ID_LEN + 1];
+            if (yyjson_get_len(nodev) != 2 * FLEET_NODE_ID_LEN) {
+                skipped++;
+            } else {
+                memcpy(hex, yyjson_get_str(nodev), 2 * FLEET_NODE_ID_LEN);
+                hex[2 * FLEET_NODE_ID_LEN] = '\0';
+                node_slot_t *s = (fleet_hex_to_id(hex, id) == FLEET_OK)
+                                     ? node_find(id)
+                                     : NULL;
+                if (s) targets[n_targets++] = s;
+                else skipped++;
+            }
+        } else if (nodesv && yyjson_is_arr(nodesv)) {
+            explicit_targets = true;
+            size_t cnt = yyjson_arr_size(nodesv);
+            for (size_t i = 0; i < cnt; ++i) {
+                yyjson_val *nv = yyjson_arr_get(nodesv, i);
+                if (!nv || !yyjson_is_str(nv) ||
+                    yyjson_get_len(nv) != 2 * FLEET_NODE_ID_LEN) {
+                    skipped++;
+                    continue;
+                }
+                char hex[2 * FLEET_NODE_ID_LEN + 1];
+                memcpy(hex, yyjson_get_str(nv), 2 * FLEET_NODE_ID_LEN);
+                hex[2 * FLEET_NODE_ID_LEN] = '\0';
+                uint8_t id[FLEET_NODE_ID_LEN];
+                node_slot_t *s = (fleet_hex_to_id(hex, id) == FLEET_OK)
+                                     ? node_find(id)
+                                     : NULL;
+                if (s) targets[n_targets++] = s;
+                else skipped++;
+            }
+        } else {
+            for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i)
+                if (H.nodes[i].used) targets[n_targets++] = &H.nodes[i];
+        }
+
+        if (explicit_targets && n_targets == 0) {
+            rc_code = 404;
+            rc_body = ERR404;
+            break;
+        }
+
+        for (uint32_t i = 0; i < n_targets; ++i) {
+            qcmd_t cmd = base;
+            if (batch) cmd.gpu_id = devices[i];
+            cmd.cmd_id = H.cmd_next++;
+            if (type == FLEET_CMD_SET_FLIGHT)
+                targets[i]->pin_override = override_pin;
+            cmd_enqueue(targets[i], &cmd, &dropped);
+            if (getenv("FLEET_HUB_DEBUG")) {
+                char hx[2 * FLEET_NODE_ID_LEN + 1];
+                fleet_id_to_hex(targets[i]->tele.node_id, hx);
+                fprintf(stderr,
+                        "[HUBDBG] cmd %s queued to node %.8s.. qc=%u\n",
+                        yyjson_get_str(tagv), hx, targets[i]->qc);
+            }
+            queued++;
+        }
+
+        char out[96];
+        int ol = snprintf(out, sizeof out,
+                          "{\"queued\":%u,\"dropped\":%u,\"skipped\":%u}",
+                          queued, dropped, skipped);
+        if (ol < 0 || (size_t)ol >= sizeof out) {
+            rc_code = 500;
+            rc_body = ERR500;
+        } else {
+            rc_code = 200;
+            respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+            yyjson_doc_free(doc);
+            return;
+        }
+    } while (0);
+
+    respond(c, rc_code ? rc_code : 400, CT_JSON, rc_body, strlen(rc_body),
+            NULL);
+    yyjson_doc_free(doc);
+}
+
+/* --------------------------------------------------------------- dispatch */
+
+static void handle_request(conn_t *c)
+{
+    const char *body = c->body_ext ? c->body_ext : c->in + c->hdr_end;
+    size_t blen = c->cl;
+
+    if (c->te_rejected) {
+        c->conn_close = true;
+        respond(c, 501, CT_JSON, ERR501, strlen(ERR501), NULL);
+        return;
+    }
+
+    /* plain HTTP on the TLS port: 301 redirect (GET/HEAD only) */
+    if (c->redirect_only) {
+        respond_https_redirect(c);
+        return;
+    }
+
+    /* zero-auth mode: private-source guardrail on EVERY route (§2.2),
+     * honoring X-Forwarded-For when --trust-proxy is set; the --allow-ip
+     * list extends the accepted sources for non-trivial topologies */
+    if (H.cfg.no_auth && !fleet_peer_allowed_ipv4(client_ip(c)) &&
+        !fleet_ip_allowlist_contains(H.cfg.allow_ips, H.cfg.allow_ip_count,
+                                     client_ip(c))) {
+        respond(c, 403, CT_JSON, ERR403, strlen(ERR403), NULL);
+        return;
+    }
+
+    /* --web-base stripping (hub-side, canonical per plan §6) */
+    const char *p = c->path;
+    const char *base = H.cfg.web_base;
+    if (base[0]) {
+        size_t bl = strlen(base);
+        char loc[128];
+        if (strcmp(p, base) == 0) {
+            snprintf(loc, sizeof loc, "%s/", base);
+            respond_redirect(c, loc);
+            return;
+        }
+        if (strncmp(p, base, bl) == 0 && p[bl] == '/') {
+            p += bl;
+        } else if (strcmp(p, "/") == 0) {
+            snprintf(loc, sizeof loc, "%s/", base);
+            respond_redirect(c, loc);
+            return;
+        } else {
+            respond(c, 404, CT_JSON, ERR404, strlen(ERR404), NULL);
+            return;
+        }
+    }
+
+    if (c->method == M_GET && strcmp(p, "/favicon.ico") == 0) {
+        respond(c, 200, CT_ICON, (const char *)fleet_web_favicon,
+                sizeof fleet_web_favicon,
+                "Cache-Control: public, max-age=86400\r\n");
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/favicon-32.png") == 0) {
+        respond(c, 200, CT_PNG, (const char *)fleet_web_favicon_png32,
+                sizeof fleet_web_favicon_png32,
+                "Cache-Control: public, max-age=86400\r\n");
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/favicon-192.png") == 0) {
+        respond(c, 200, CT_PNG, (const char *)fleet_web_favicon_png192,
+                sizeof fleet_web_favicon_png192,
+                "Cache-Control: public, max-age=86400\r\n");
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/") == 0) {
+        respond(c, 200, CT_HTML, (const char *)fleet_web_ui,
+                sizeof fleet_web_ui, "Content-Encoding: gzip\r\nCache-Control: no-store\r\n");
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/api/v1/fleet") == 0) {
+        h_fleet(c);
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/api/v1/events") == 0) {
+        h_events(c);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/heartbeat") == 0) {
+        h_heartbeat(c, body, blen);
+        return;
+    }
+    if (H.cfg.read_only_proxy && c->have_xff && c->method == M_POST &&
+        (strcmp(p, "/api/v1/cmd") == 0 || strcmp(p, "/api/v1/flights") == 0 ||
+         strcmp(p, "/api/v1/rig/delete") == 0 || strcmp(p, "/api/v1/rig/pin") == 0 ||
+         strcmp(p, "/api/v1/login") == 0 ||
+         strcmp(p, "/api/v1/admin/unlock") == 0 ||
+         strcmp(p, "/api/v1/admin/lock") == 0 ||
+         strcmp(p, "/api/v1/admin/password") == 0)) {
+        static const char ro_err[] = "{\"error\":\"read_only_demo\"}";
+        respond(c, 403, CT_JSON, ro_err, sizeof ro_err - 1, NULL);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/cmd") == 0) {
+        h_cmd(c, body, blen);
+        return;
+    }
+    if (c->method == M_GET && strcmp(p, "/api/v1/flights") == 0) {
+        h_flights_get(c);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/flights") == 0) {
+        h_flights_post(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/login") == 0) {
+        h_login(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/admin/unlock") == 0) {
+        h_admin_unlock(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/admin/lock") == 0) {
+        h_admin_lock(c);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/admin/password") == 0) {
+        h_admin_password(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/rig/delete") == 0) {
+        h_rig_delete(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/rig/pin") == 0) {
+        h_rig_pin(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/rig/pin/check") == 0) {
+        h_pin_check(c, body, blen);
+        return;
+    }
+    if (strcmp(p, "/api/v1/fleet") == 0 || strcmp(p, "/api/v1/events") == 0 ||
+        strcmp(p, "/api/v1/heartbeat") == 0 ||
+        strcmp(p, "/api/v1/cmd") == 0 || strcmp(p, "/api/v1/login") == 0 ||
+        strcmp(p, "/api/v1/admin/unlock") == 0 ||
+        strcmp(p, "/api/v1/admin/lock") == 0 ||
+        strcmp(p, "/api/v1/admin/password") == 0 ||
+        strcmp(p, "/api/v1/flights") == 0 ||
+        strcmp(p, "/api/v1/rig/delete") == 0 ||
+        strcmp(p, "/api/v1/rig/pin") == 0 ||
+        strcmp(p, "/api/v1/rig/pin/check") == 0) {
+        respond(c, 405, CT_JSON, ERR405, strlen(ERR405), NULL);
+        return;
+    }
+    respond(c, 404, CT_JSON, ERR404, strlen(ERR404), NULL);
+}
+
+/* ------------------------------------------------------------ event loop */
+
+static void accept_all(void)
+{
+    for (;;) {
+        struct sockaddr_in pa;
+        socklen_t pl = sizeof pa;
+        int fd = accept(H.lfd, (struct sockaddr *)&pa, &pl);
+        if (fd < 0) return; /* EAGAIN or transient error */
+
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+        if (fd >= MAX_FDS) {
+            close(fd);
+            continue;
+        }
+        conn_t *c = NULL;
+        for (int i = 0; i < MAX_CONNS; ++i) {
+            if (!H.conns[i].in_use) {
+                c = &H.conns[i];
+                break;
+            }
+        }
+        if (!c) {
+            close(fd);
+            continue;
+        }
+        memset(c, 0, sizeof *c);
+        c->fd = fd;
+        c->in_use = true;
+        c->state = C_READ;
+        c->keep_alive = true; /* HTTP/1.1 default; refined at parse */
+        c->peer = ntohl(pa.sin_addr.s_addr);
+        c->last_ms = H.now_ms;
+        H.by_fd[fd] = c;
+
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof ev);
+        ev.events = EPOLLIN;
+        ev.data.fd = fd;
+        epoll_ctl(H.epfd, EPOLL_CTL_ADD, fd, &ev);
+    }
+}
+
+static void tick(void)
+{
+    /* fleet history sample + SSE delta + status-transition alerts (2 s) */
+    if (H.now_ms - H.last_hist_ms >= FLEET_HIST_INTERVAL_MS) {
+        H.last_hist_ms = H.now_ms;
+        uint64_t hs = 0;
+        double w = 0.0;
+        unsigned on = 0, st = 0, off = 0;
+        for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+            node_slot_t *s = &H.nodes[i];
+            if (!s->used) continue;
+            const char *sts = node_status(s);
+            int code = strcmp(sts, "online") == 0   ? 1
+                       : strcmp(sts, "stale") == 0  ? 2
+                                                   : 3;
+            if (code == 1) on++;
+            else if (code == 2) st++;
+            else off++;
+
+            if (s->prev_status == 0) {
+                s->prev_status = (uint8_t)code;
+            } else if (code != s->prev_status) {
+                char hex[2 * FLEET_NODE_ID_LEN + 1];
+                fleet_id_to_hex(s->tele.node_id, hex);
+                if (code == 3)
+                    sse_alert("RIG_OFFLINE", hex, s->tele.hostname);
+                else if (code == 2 && s->prev_status == 1)
+                    sse_alert("RIG_STALE", hex, s->tele.hostname);
+                else
+                    sse_alert("RIG_ONLINE", hex, s->tele.hostname);
+                s->prev_status = (uint8_t)code;
+            }
+
+            if (code != 3) {
+                for (uint32_t g = 0; g < s->tele.gpu_count; ++g) {
+                    hs += s->tele.gpus[g].rate_hs;
+                    w += s->tele.gpus[g].power_w;
+                }
+            }
+        }
+        for (uint32_t a = 0; a < H.algo_hist_n; ++a)
+            H.algo_hist[a].hs[H.hist_pos] = 0;
+        for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+            const node_slot_t *s = &H.nodes[i];
+            if (!s->used || strcmp(node_status(s), "online") != 0) continue;
+            const char *raw_tag = s->tele.algo[0] ? s->tele.algo : "unknown";
+            const char *tag = strcmp(raw_tag, "MERCAHASH2") == 0 ? "MCA" : raw_tag;
+            uint64_t ghs = 0;
+            for (uint32_t g = 0; g < s->tele.gpu_count; ++g) ghs += s->tele.gpus[g].rate_hs;
+            if (ghs > 0 && strcmp(tag, "IDLE") != 0) {
+                uint32_t ai = 0;
+                while (ai < H.algo_hist_n && strcmp(H.algo_hist[ai].algo, tag) != 0) ++ai;
+                if (ai == H.algo_hist_n && H.algo_hist_n < 64) {
+                    memset(&H.algo_hist[ai], 0, sizeof H.algo_hist[ai]);
+                    snprintf(H.algo_hist[ai].algo, sizeof H.algo_hist[ai].algo, "%s", tag);
+                    H.algo_hist_n++;
+                }
+                if (ai < H.algo_hist_n) H.algo_hist[ai].hs[H.hist_pos] += ghs;
+            }
+            const char *raw_ctag = s->tele.cpu_algo[0] ? s->tele.cpu_algo
+                                : (s->tele.cpu_khs > 0.0 ? "CPU" : NULL);
+            const char *ctag = (raw_ctag && strcmp(raw_ctag, "MERCAHASH2") == 0) ? "MCA" : raw_ctag;
+            if (ctag && s->tele.cpu_khs > 0.0) {
+                uint32_t ai = 0;
+                while (ai < H.algo_hist_n && strcmp(H.algo_hist[ai].algo, ctag) != 0) ++ai;
+                if (ai == H.algo_hist_n && H.algo_hist_n < 64) {
+                    memset(&H.algo_hist[ai], 0, sizeof H.algo_hist[ai]);
+                    snprintf(H.algo_hist[ai].algo, sizeof H.algo_hist[ai].algo, "%s", ctag);
+                    H.algo_hist_n++;
+                }
+                if (ai < H.algo_hist_n)
+                    H.algo_hist[ai].hs[H.hist_pos] += (uint64_t)(s->tele.cpu_khs * 1000.0);
+            }
+        }
+        H.hist_hs[H.hist_pos] = hs;
+        H.hist_w[H.hist_pos] = w;
+        H.hist_pos = (H.hist_pos + 1) % FLEET_HIST_SAMPLES;
+        if (H.hist_len < FLEET_HIST_SAMPLES) H.hist_len++;
+        H.agg_hs = hs;
+        H.agg_w = w;
+        H.agg_online = on;
+        H.agg_stale = st;
+        H.agg_offline = off;
+
+        char frame[512];
+        int l = snprintf(frame, sizeof frame,
+                         "event: delta\ndata: {\"hs\":%llu,\"w\":%.1f,"
+                         "\"online\":%u,\"stale\":%u,\"offline\":%u,"
+                         "\"nodes\":%u}\n\n",
+                         (unsigned long long)hs, w, on, st, off,
+                         on + st + off);
+        if (l > 0) sse_broadcast(frame, (size_t)l);
+    }
+
+    /* idle-connection reap (slowloris hygiene) */
+    if (H.now_ms - H.last_sweep_ms >= 1000) {
+        H.last_sweep_ms = H.now_ms;
+        for (int i = 0; i < MAX_CONNS; ++i) {
+            conn_t *c = &H.conns[i];
+            if (c->in_use && H.now_ms - c->last_ms > IDLE_MS)
+                close_conn(c);
+        }
+    }
+}
+
+/* ------------------------------------------------------- TLS server setup */
+
+/* Ephemeral self-signed P-256 certificate, generated in RAM (plan §2.2).
+ * OpenSSL 3.5 (x86-64 deps) has the one-shot generator; the pinned 1.1.1w
+ * ARM64 archives use the classic EVP_PKEY_CTX path. */
+static int tls_selfsigned_cert(SSL_CTX *ctx)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_PKEY *pkey = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "P-256");
+    if (!pkey) return -1;
+#else
+    EVP_PKEY *pkey = NULL;
+    EVP_PKEY_CTX *kc = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+    if (!kc) return -1;
+    if (EVP_PKEY_keygen_init(kc) <= 0 ||
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kc, NID_X9_62_prime256v1) <= 0 ||
+        EVP_PKEY_keygen(kc, &pkey) <= 0) {
+        EVP_PKEY_CTX_free(kc);
+        return -1;
+    }
+    EVP_PKEY_CTX_free(kc);
+#endif
+
+    X509 *x = X509_new();
+    if (!x) {
+        EVP_PKEY_free(pkey);
+        return -1;
+    }
+
+    if (X509_set_version(x, 2) != 1 ||
+        ASN1_INTEGER_set(X509_get_serialNumber(x), (long)time(NULL)) != 1 ||
+        !X509_gmtime_adj(X509_getm_notBefore(x), -3600) ||
+        !X509_gmtime_adj(X509_getm_notAfter(x), 825L * 24L * 3600L))
+        goto fail;
+
+    X509_NAME *name = X509_get_subject_name(x);
+    if (!name) goto fail;
+    if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"hooxpu-hub", -1,
+                                   -1, 0) != 1)
+        goto fail;
+    if (X509_set_issuer_name(x, name) != 1) goto fail;
+    if (X509_set_pubkey(x, pkey) != 1) goto fail;
+
+    /* Browsers require subjectAltName, not CN */
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(
+        NULL, NULL, NID_subject_alt_name, "DNS:hooxpu.local,DNS:localhost");
+    if (ext) {
+        X509_add_ext(x, ext, -1);
+        X509_EXTENSION_free(ext);
+    }
+
+    if (X509_sign(x, pkey, EVP_sha256()) == 0) goto fail;
+    if (SSL_CTX_use_certificate(ctx, x) != 1) goto fail;
+    if (SSL_CTX_use_PrivateKey(ctx, pkey) != 1) goto fail;
+
+    X509_free(x);
+    EVP_PKEY_free(pkey);
+    return 0;
+
+fail:
+    X509_free(x);
+    EVP_PKEY_free(pkey);
+    return -1;
+}
+
+/* ------------------------------------------------------- public lifecycle */
+
+int fleet_hub_parse_bind(const char *spec, char *host, size_t host_cap,
+                         uint16_t *port)
+{
+    char tmp[80];
+    if (!spec || !*spec || !host || host_cap == 0 || !port) return -1;
+    if (strlen(spec) >= sizeof tmp) return -1;
+    strcpy(tmp, spec);
+
+    char *colon = strrchr(tmp, ':');
+    long port_val = 8440;
+
+    if (colon) {
+        *colon = '\0';
+        if (*tmp) {
+            if (strlen(tmp) >= host_cap) return -1;
+            snprintf(host, host_cap, "%s", tmp);
+        } else {
+            snprintf(host, host_cap, "0.0.0.0");
+        }
+        char *e = NULL;
+        port_val = strtol(colon + 1, &e, 10);
+        if (!e || *e != '\0' || port_val < 1 || port_val > 65535) return -1;
+    } else {
+        int all_digits = 1;
+        for (const char *p = tmp; *p; ++p)
+            if (*p < '0' || *p > '9') { all_digits = 0; break; }
+        if (all_digits && *tmp) {
+            char *e = NULL;
+            port_val = strtol(tmp, &e, 10);
+            if (!e || *e != '\0' || port_val < 1 || port_val > 65535)
+                return -1;
+            snprintf(host, host_cap, "0.0.0.0");
+        } else {
+            if (strlen(tmp) >= host_cap) return -1;
+            snprintf(host, host_cap, "%s", tmp);
+        }
+    }
+
+    struct in_addr ia;
+    if (inet_pton(AF_INET, host, &ia) != 1) return -1;
+    *port = (uint16_t)port_val;
+    return 0;
+}
+
+bool fleet_hub_singleton(void)
+{
+    return atomic_load(&local_seen) && !atomic_load(&peer_seen) &&
+           mono_ms() >= atomic_load(&singleton_after);
+}
+
+int fleet_hub_start(const fleet_hub_cfg_t *cfg)
+{
+    atomic_store(&local_seen, false);
+    atomic_store(&peer_seen, false);
+    atomic_store(&singleton_after, mono_ms() + 6000);
+    memset(&H, 0, sizeof H);
+    H.lfd = H.epfd = -1;
+    H.cfg = *cfg;
+    H.cmd_next = 1;
+    H.stale_ms = FLEET_HUB_DEFAULT_STALE_MS;
+    H.offline_ms = FLEET_HUB_DEFAULT_OFFLINE_MS;
+    H.admin_idle_ms = ADMIN_IDLE_TTL_MS;
+
+    /* test hook (documented in fleet_hub.h): scale thresholds for suites */
+    const char *e = getenv("FLEET_STALE_MS");
+    if (e && *e) {
+        uint64_t v = strtoull(e, NULL, 10);
+        if (v >= 100) H.stale_ms = v;
+    }
+    e = getenv("FLEET_OFFLINE_MS");
+    if (e && *e) {
+        uint64_t v = strtoull(e, NULL, 10);
+        if (v >= 100) H.offline_ms = v;
+    }
+    e = getenv("FLEET_ADMIN_IDLE_MS");
+    if (e && *e) {
+        uint64_t v = strtoull(e, NULL, 10);
+        if (v >= 100) H.admin_idle_ms = v;
+    }
+    if (H.offline_ms < H.stale_ms) H.offline_ms = H.stale_ms;
+
+    /* --state-file: load flights, pins and remembered rigs at startup */
+    H.now_ms = mono_ms();
+    if (H.cfg.state_file[0]) {
+        int sl = state_load();
+        if (sl == STATE_LOAD_ERROR) return -1;
+        if (H.state_dirty && !state_save()) return -1;
+    }
+    if (!H.admin_ready || H.admin_is_default) {
+        char init_pw[17];
+        if (!admin_gen_initial_password(init_pw) ||
+            !admin_set_password(init_pw, strlen(init_pw))) {
+            OPENSSL_cleanse(init_pw, sizeof init_pw);
+            return -1;
+        }
+        snprintf(H.admin_pw, sizeof H.admin_pw, "%s", init_pw);
+        H.admin_is_default = true;
+        if (H.cfg.state_file[0]) {
+            H.state_dirty = true;
+            if (!state_save()) {
+                OPENSSL_cleanse(init_pw, sizeof init_pw);
+                OPENSSL_cleanse(H.admin_pw, sizeof H.admin_pw);
+                return -1;
+            }
+        }
+        printf("[FLEET] Admin password: %s (temporary setup; change in Admin)\n",
+               init_pw);
+        fflush(stdout);
+        OPENSSL_cleanse(init_pw, sizeof init_pw);
+    } else {
+        printf("[FLEET] Admin unlock: enabled (configured password loaded from state)\n");
+        fflush(stdout);
+    }
+
+    /* TLS 1.3 context (Sprint 2); -2 = TLS setup failure, -1 = socket/bind */
+    if (cfg->tls) {
+        H.ssl_ctx = SSL_CTX_new(TLS_server_method());
+        if (!H.ssl_ctx) return -2;
+        SSL_CTX_set_min_proto_version(H.ssl_ctx, TLS1_3_VERSION);
+        SSL_CTX_set_mode(H.ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                       SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        if (cfg->tls_selfsigned) {
+            if (tls_selfsigned_cert(H.ssl_ctx) != 0) {
+                SSL_CTX_free(H.ssl_ctx);
+                H.ssl_ctx = NULL;
+                return -2;
+            }
+        } else {
+            if (SSL_CTX_use_certificate_chain_file(H.ssl_ctx,
+                                                  cfg->tls_cert) != 1 ||
+                SSL_CTX_use_PrivateKey_file(H.ssl_ctx, cfg->tls_key,
+                                            SSL_FILETYPE_PEM) != 1 ||
+                SSL_CTX_check_private_key(H.ssl_ctx) != 1) {
+                SSL_CTX_free(H.ssl_ctx);
+                H.ssl_ctx = NULL;
+                return -2;
+            }
+        }
+    }
+
+    struct in_addr ia;
+    if (inet_pton(AF_INET, cfg->bind_host, &ia) != 1) return -1;
+
+    H.lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (H.lfd < 0) return -1;
+    int one = 1;
+    setsockopt(H.lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(cfg->port);
+    sa.sin_addr = ia;
+    if (bind(H.lfd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(H.lfd);
+        H.lfd = -1;
+        return -1;
+    }
+    if (listen(H.lfd, 512) != 0) {
+        close(H.lfd);
+        H.lfd = -1;
+        return -1;
+    }
+    int fl = fcntl(H.lfd, F_GETFL, 0);
+    fcntl(H.lfd, F_SETFL, (fl >= 0 ? fl : 0) | O_NONBLOCK);
+
+    H.epfd = epoll_create(1);
+    if (H.epfd < 0) {
+        close(H.lfd);
+        H.lfd = -1;
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.fd = H.lfd;
+    epoll_ctl(H.epfd, EPOLL_CTL_ADD, H.lfd, &ev);
+    return 0;
+}
+
+void fleet_hub_run(void)
+{
+    struct epoll_event evs[64];
+    while (!H.stop) {
+        /* Wake at the sample deadline even on a quiet fleet. Timestamp
+         * received frames after the wait, not up to one tick before it. */
+        uint64_t now = mono_ms();
+        uint64_t due = H.last_hist_ms + FLEET_HIST_INTERVAL_MS;
+        int timeout = due <= now ? 0 : due - now < TICK_MS ? (int)(due - now) : TICK_MS;
+        int n = epoll_wait(H.epfd, evs, 64, timeout);
+        H.now_ms = mono_ms();
+        if (n < 0) {
+            if (errno == EINTR) {
+                tick();
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < n; ++i) {
+            int fd = evs[i].data.fd;
+            uint32_t re = evs[i].events;
+            if (fd == H.lfd) {
+                accept_all();
+                continue;
+            }
+            conn_t *c = (fd >= 0 && fd < MAX_FDS) ? H.by_fd[fd] : NULL;
+            if (!c) continue;
+            if (re & (EPOLLHUP | EPOLLERR)) {
+                close_conn(c);
+                continue;
+            }
+            if ((re & EPOLLIN) && c->state == C_SSE) sse_drain(c);
+            else if ((re & EPOLLIN) && c->state == C_READ) on_readable(c);
+            if (fd < MAX_FDS && H.by_fd[fd] != c) continue; /* closed */
+            if (re & EPOLLOUT) {
+                if (c->state == C_WRITE || c->state == C_SSE ||
+                    c->cout_len > c->cout_sent)
+                    flush_out(c);
+            }
+        }
+        tick();
+    }
+}
+
+void fleet_hub_stop(void)
+{
+    H.stop = 1;
+}
+
+void fleet_hub_shutdown(void)
+{
+    for (int i = 0; i < MAX_CONNS; ++i) {
+        conn_t *c = &H.conns[i];
+        if (c->in_use) close_conn(c);
+    }
+    /* clean shutdown captures the latest telemetry snapshot too */
+    if (H.cfg.state_file[0]) {
+        H.state_dirty = true;
+        state_save();
+    }
+    if (H.lfd >= 0) {
+        close(H.lfd);
+        H.lfd = -1;
+    }
+    if (H.epfd >= 0) {
+        close(H.epfd);
+        H.epfd = -1;
+    }
+    if (H.ssl_ctx) {
+        SSL_CTX_free(H.ssl_ctx);
+        H.ssl_ctx = NULL;
+    }
+    OPENSSL_cleanse(H.admin_pw, sizeof H.admin_pw);
+    OPENSSL_cleanse(H.admin_salt, sizeof H.admin_salt);
+    OPENSSL_cleanse(H.admin_hash, sizeof H.admin_hash);
+}
+
+int fleet_hub_reset_admin_password(const char *state_file)
+{
+    if (!state_file || !state_file[0]) {
+        fprintf(stderr, "[FLEET] --reset-admin-password requires a state file\n");
+        return 2;
+    }
+    FILE *f = fopen(state_file, "rb");
+    if (!f) {
+        if (errno == ENOENT) {
+            printf("[FLEET] No state file at %s; next startup will generate a temporary setup password.\n",
+                   state_file);
+            return 0;
+        }
+        fprintf(stderr, "[FLEET] Cannot read state file %s: %s\n",
+                state_file, strerror(errno));
+        return 1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fprintf(stderr, "[FLEET] Seek failed on %s\n", state_file);
+        fclose(f);
+        return 1;
+    }
+    long sz = ftell(f);
+    if (sz < 0 || (unsigned long)sz > STATE_FILE_MAX_BYTES) {
+        fprintf(stderr, "[FLEET] Invalid size for %s\n", state_file);
+        fclose(f);
+        return 1;
+    }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return 1; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    if (ferror(f)) {
+        fprintf(stderr, "[FLEET] Read error on %s\n", state_file);
+        free(buf);
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    buf[n] = '\0';
+
+    yyjson_doc *doc = yyjson_read(buf, n, 0);
+    free(buf);
+    if (!doc) {
+        fprintf(stderr, "[FLEET] State file %s is not valid JSON\n", state_file);
+        return 1;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *ver = (root && yyjson_is_obj(root))
+                          ? yyjson_obj_get(root, "v") : NULL;
+    if (!ver || !yyjson_is_uint(ver) ||
+        yyjson_get_uint(ver) != STATE_FILE_VERSION) {
+        fprintf(stderr, "[FLEET] Unsupported or missing version in %s\n",
+                state_file);
+        yyjson_doc_free(doc);
+        return 1;
+    }
+
+    yyjson_mut_doc *mdoc = yyjson_doc_mut_copy(doc, NULL);
+    yyjson_doc_free(doc);
+    if (!mdoc) return 1;
+    yyjson_mut_val *mroot = yyjson_mut_doc_get_root(mdoc);
+    yyjson_mut_obj_remove_key(mroot, "admin");
+
+    size_t out_len = 0;
+    char *out = yyjson_mut_write(mdoc, 0, &out_len);
+    yyjson_mut_doc_free(mdoc);
+    if (!out) return 1;
+
+    char tmp[300];
+    bool ok = false;
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", state_file) < (int)sizeof tmp) {
+        FILE *wf = fopen(tmp, "wb");
+        if (wf) {
+            (void)fchmod(fileno(wf), 0600);
+            size_t off = 0;
+            while (off < out_len) {
+                size_t w = fwrite(out + off, 1, out_len - off, wf);
+                if (w == 0) break;
+                off += w;
+            }
+            bool wrote = off == out_len && fputc('\n', wf) != EOF;
+            if (fclose(wf) != 0) wrote = false;
+            if (wrote && rename(tmp, state_file) == 0) ok = true;
+            else unlink(tmp);
+        }
+    }
+    free(out);
+    if (!ok) {
+        fprintf(stderr, "[FLEET] Failed to write %s\n", state_file);
+        return 1;
+    }
+    printf("[FLEET] Admin password reset in %s (fleet data preserved). Start the hub to generate a new temporary setup password.\n",
+           state_file);
+    return 0;
+}
