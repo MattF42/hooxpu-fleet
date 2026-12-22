@@ -2,6 +2,8 @@
 
 Standalone, dynamically-linked Fleet Manager hub for monitoring and managing mining rigs.
 
+Mostly "Vibe Coded" with occasional Hooman direction and security checks
+
 ## Dependencies
 - C11 compiler (`gcc` or `clang`)
 - OpenSSL development headers (`libssl-dev` / `openssl-devel`)
