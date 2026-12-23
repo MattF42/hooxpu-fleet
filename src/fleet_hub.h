@@ -25,7 +25,7 @@
 #define FLEET_HIST_INTERVAL_MS   2000u
 #define FLEET_HUB_DEFAULT_STALE_MS   20000u
 #define FLEET_HUB_DEFAULT_OFFLINE_MS 60000u
-#define FLEET_DEFAULT_UPDATE_URL "https://htn-dl.foztor.net/fleet/content-manifest.json"
+#define FLEET_DEFAULT_UPDATE_URL "https://hooxpu-api.foztor.net/fleet/content-manifest.json"
 
 /* ---- Yield / Gross-Profit benchmark registry (MS1) ---------------------- */
 /* Private-by-default per-rig/per-device benchmark results. Persisted in the
@@ -40,11 +40,11 @@
 #define FLEET_BENCH_REPORT_BATCH_MAX   64u
 #define FLEET_BENCH_DURATION_MAX_S     3600u
 #define FLEET_DEFAULT_PUBLIC_BENCH_URL \
-    "https://htn-dl.foztor.net/fleet/benchmarks.json"
+    "https://hooxpu-api.foztor.net/fleet/benchmarks.json"
 
 /* ---- Live market / nethash feed + spec-mining overrides (MS3) ----------- */
 #define FLEET_DEFAULT_MARKET_URL \
-    "https://htn-dl.foztor.net/fleet/market.json"
+    "https://hooxpu-api.foztor.net/fleet/market.json"
 #define FLEET_MARKET_MAX_COINS 64u
 #define FLEET_MARKET_COIN_ID_LEN 64u
 #define FLEET_MARKET_FIRST_MS  2000u    /* first auto fetch after startup    */
