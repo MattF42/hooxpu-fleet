@@ -117,7 +117,7 @@ static const char REDIRECT_BODY[] =
     "<body><p>This endpoint speaks TLS. Redirecting to HTTPS...</p></body>"
     "</html>";
 
-typedef enum { M_GET, M_POST, M_HEAD, M_OTHER } method_t;
+typedef enum { M_GET, M_POST, M_DELETE, M_HEAD, M_OTHER } method_t;
 typedef enum { C_READ, C_WRITE, C_SSE } cstate_t;
 
 /* Flight sheet (Sprint 3.5, plan §2.4): a named mining preset. Stored
@@ -460,6 +460,11 @@ typedef struct {
     flight_sheet_t flights[FLEET_HUB_FLIGHTS_MAX];
     uint32_t flight_count;
     bool state_dirty;
+
+    /* Private benchmark registry + sharing prefs (MS1, state_file). */
+    fleet_bench_entry_t bench[FLEET_HUB_BENCH_MAX];
+    uint32_t bench_count;
+    fleet_bench_prefs_t bench_prefs;
 
     /* SSE tick aggregates (rebuilt every 2 s) */
     uint64_t agg_hs;
@@ -1728,6 +1733,13 @@ static uint64_t mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+static uint64_t wall_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static size_t find_crlf2(const char *buf, size_t len)
 {
     if (len < 4) return NOT_FOUND;
@@ -2464,6 +2476,7 @@ static int parse_headers(conn_t *c, size_t hdr_end)
     size_t mlen = (size_t)(sp1 - p);
     if (mlen == 3 && memcmp(p, "GET", 3) == 0) c->method = M_GET;
     else if (mlen == 4 && memcmp(p, "POST", 4) == 0) c->method = M_POST;
+    else if (mlen == 6 && memcmp(p, "DELETE", 6) == 0) c->method = M_DELETE;
     else if (mlen == 4 && memcmp(p, "HEAD", 4) == 0) c->method = M_HEAD;
     else c->method = M_OTHER;
 
@@ -2979,6 +2992,256 @@ static bool pin_set(const uint8_t id[FLEET_NODE_ID_LEN], const char *name)
     return true;
 }
 
+/* ------------------------------------------- benchmark registry (MS1) */
+
+/* True when `algo` is a miner-reported algorithm name present in the active
+ * coin table (override table if loaded, else the generated built-in table). */
+static bool algo_known(const char *algo)
+{
+    if (!algo || !*algo) return false;
+    if (H.coins_override.active) {
+        for (uint32_t i = 0; i < H.coins_override.coin_count; ++i)
+            if (strcmp(H.coins_override.coins[i].algo, algo) == 0) return true;
+        return false;
+    }
+    for (size_t i = 0; i < FLEET_COIN_COUNT; ++i)
+        if (strcmp(fleet_coin_table[i].algo, algo) == 0) return true;
+    return false;
+}
+
+/* Device keys are a closed namespace: "cpu" or "gpu:<n>" with 0 <= n <
+ * FLEET_MAX_GPUS. Rejecting arbitrary keys keeps the private store bounded
+ * and makes (node_id, device_key, algo) a clean, predictable upsert key. */
+static bool bench_device_key_valid(const char *k)
+{
+    if (!k || !*k) return false;
+    if (strcmp(k, "cpu") == 0) return true;
+    if (strncmp(k, "gpu:", 4) != 0) return false;
+    const char *d = k + 4;
+    if (!*d) return false;
+    unsigned long v = 0;
+    for (const char *p = d; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (unsigned long)(*p - '0');
+        if (v >= FLEET_MAX_GPUS) return false;
+    }
+    return true;
+}
+
+/* http(s) URL, bounded, printable, no whitespace. */
+static bool bench_url_valid(const char *u)
+{
+    if (!u) return false;
+    size_t n = strlen(u);
+    if (n == 0 || n >= 256) return false;
+    if (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0)
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)u[i];
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    return true;
+}
+
+/* Parses and validates one benchmark entry object (shared by the report
+ * endpoint and the state-file loader). On failure *why names the reason. */
+static bool bench_entry_parse(yyjson_val *o, fleet_bench_entry_t *e,
+                              const char **why)
+{
+    if (why) *why = "bad_request";
+    if (!o || !yyjson_is_obj(o)) return false;
+    memset(e, 0, sizeof *e);
+
+    yyjson_val *nv = yyjson_obj_get(o, "node_id");
+    if (!nv) nv = yyjson_obj_get(o, "id");
+    if (!nv || !yyjson_is_str(nv) || yyjson_get_len(nv) != 32) {
+        if (why) *why = "bad_node_id";
+        return false;
+    }
+    char hex[2 * FLEET_NODE_ID_LEN + 1];
+    memcpy(hex, yyjson_get_str(nv), 32);
+    hex[32] = '\0';
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (fleet_hex_to_id(hex, id) != FLEET_OK) {
+        if (why) *why = "bad_node_id";
+        return false;
+    }
+    fleet_id_to_hex(id, e->node_id_hex);
+
+    yyjson_val *v = yyjson_obj_get(o, "device_key");
+    if (!v || !yyjson_is_str(v)) {
+        if (why) *why = "bad_device_key";
+        return false;
+    }
+    size_t l = yyjson_get_len(v);
+    if (l == 0 || l >= sizeof e->device_key) {
+        if (why) *why = "bad_device_key";
+        return false;
+    }
+    memcpy(e->device_key, yyjson_get_str(v), l);
+    e->device_key[l] = '\0';
+    if (!bench_device_key_valid(e->device_key)) {
+        if (why) *why = "bad_device_key";
+        return false;
+    }
+
+    v = yyjson_obj_get(o, "device_model");
+    if (v && !yyjson_is_null(v)) {
+        if (!yyjson_is_str(v)) {
+            if (why) *why = "bad_device_model";
+            return false;
+        }
+        l = yyjson_get_len(v);
+        if (l >= sizeof e->device_model) {
+            if (why) *why = "bad_device_model";
+            return false;
+        }
+        const char *s = yyjson_get_str(v);
+        for (size_t i = 0; i < l; ++i) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c >= 0x7f) {
+                if (why) *why = "bad_device_model";
+                return false;
+            }
+        }
+        memcpy(e->device_model, s, l);
+        e->device_model[l] = '\0';
+    }
+
+    v = yyjson_obj_get(o, "algo");
+    if (!v || !yyjson_is_str(v)) {
+        if (why) *why = "unknown_algo";
+        return false;
+    }
+    l = yyjson_get_len(v);
+    if (l == 0 || l >= sizeof e->algo) {
+        if (why) *why = "unknown_algo";
+        return false;
+    }
+    memcpy(e->algo, yyjson_get_str(v), l);
+    e->algo[l] = '\0';
+    if (!algo_known(e->algo)) {
+        if (why) *why = "unknown_algo";
+        return false;
+    }
+
+    v = yyjson_obj_get(o, "rate_hs");
+    if (!v || !yyjson_is_num(v)) {
+        if (why) *why = "bad_rate";
+        return false;
+    }
+    e->rate_hs = yyjson_get_num(v);
+    /* NaN fails the comparison; +inf/-inf fail the upper bound. */
+    if (!(e->rate_hs > 0.0 && e->rate_hs <= 1e18)) {
+        if (why) *why = "bad_rate";
+        return false;
+    }
+
+    e->power_w = 0.0;
+    v = yyjson_obj_get(o, "power_w");
+    if (v && !yyjson_is_null(v)) {
+        if (!yyjson_is_num(v)) {
+            if (why) *why = "bad_power";
+            return false;
+        }
+        e->power_w = yyjson_get_num(v);
+        if (!(e->power_w >= 0.0 && e->power_w <= 1e6)) {
+            if (why) *why = "bad_power";
+            return false;
+        }
+    }
+
+    e->duration_s = 0;
+    v = yyjson_obj_get(o, "duration_s");
+    if (v && !yyjson_is_null(v)) {
+        if (yyjson_is_uint(v)) {
+            uint64_t d = yyjson_get_uint(v);
+            if (d > FLEET_BENCH_DURATION_MAX_S) {
+                if (why) *why = "bad_duration";
+                return false;
+            }
+            e->duration_s = (uint32_t)d;
+        } else if (yyjson_is_sint(v) && yyjson_get_sint(v) >= 0 &&
+                   (uint64_t)yyjson_get_sint(v) <= FLEET_BENCH_DURATION_MAX_S) {
+            e->duration_s = (uint32_t)yyjson_get_sint(v);
+        } else {
+            if (why) *why = "bad_duration";
+            return false;
+        }
+    }
+
+    e->source[0] = '\0'; /* caller assigns the default ("local"/"manual") */
+    v = yyjson_obj_get(o, "source");
+    if (v && !yyjson_is_null(v)) {
+        if (!yyjson_is_str(v)) {
+            if (why) *why = "bad_source";
+            return false;
+        }
+        l = yyjson_get_len(v);
+        if (l == 0 || l >= sizeof e->source) {
+            if (why) *why = "bad_source";
+            return false;
+        }
+        memcpy(e->source, yyjson_get_str(v), l);
+        e->source[l] = '\0';
+        if (strcmp(e->source, "local") != 0 &&
+            strcmp(e->source, "manual") != 0 &&
+            strcmp(e->source, "public") != 0) {
+            if (why) *why = "bad_source";
+            return false;
+        }
+    }
+
+    e->updated_at = 0; /* caller assigns (state load may preserve its own) */
+    return true;
+}
+
+static fleet_bench_entry_t *bench_find(const char *node_hex,
+                                       const char *device_key,
+                                       const char *algo)
+{
+    for (uint32_t i = 0; i < H.bench_count; ++i) {
+        fleet_bench_entry_t *e = &H.bench[i];
+        if (strcmp(e->node_id_hex, node_hex) == 0 &&
+            strcmp(e->device_key, device_key) == 0 &&
+            strcmp(e->algo, algo) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+/* Upsert by (node_id, device_key, algo). Returns 0 on success, -1 on full. */
+static int bench_upsert(const fleet_bench_entry_t *e)
+{
+    fleet_bench_entry_t *slot = bench_find(e->node_id_hex, e->device_key,
+                                           e->algo);
+    if (!slot) {
+        if (H.bench_count >= FLEET_HUB_BENCH_MAX) return -1;
+        slot = &H.bench[H.bench_count++];
+    }
+    *slot = *e;
+    return 0;
+}
+
+static void bench_add_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+                           const fleet_bench_entry_t *e)
+{
+    yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
+    if (!o) return;
+    yyjson_mut_obj_add_strn(doc, o, "node_id", e->node_id_hex,
+                            strlen(e->node_id_hex));
+    yyjson_mut_obj_add_strn(doc, o, "device_key", e->device_key,
+                            strlen(e->device_key));
+    yyjson_mut_obj_add_strn(doc, o, "device_model", e->device_model,
+                            strlen(e->device_model));
+    yyjson_mut_obj_add_strn(doc, o, "algo", e->algo, strlen(e->algo));
+    yyjson_mut_obj_add_real(doc, o, "rate_hs", e->rate_hs);
+    yyjson_mut_obj_add_real(doc, o, "power_w", e->power_w);
+    yyjson_mut_obj_add_uint(doc, o, "duration_s", e->duration_s);
+    yyjson_mut_obj_add_uint(doc, o, "updated_at", e->updated_at);
+    yyjson_mut_obj_add_strn(doc, o, "source", e->source, strlen(e->source));
+}
+
 /* --------------------------------------------------- persistent state */
 
 static bool state_parse_sheet(yyjson_val *o, flight_sheet_t *s)
@@ -3180,6 +3443,73 @@ static int state_load(void)
         }
     }
 
+    /* private benchmark registry (MS1; optional, absent in older files) */
+    yyjson_val *ba = yyjson_obj_get(root, "benchmarks");
+    if (ba && yyjson_is_arr(ba)) {
+        size_t cnt = yyjson_arr_size(ba);
+        for (size_t i = 0; i < cnt; ++i) {
+            yyjson_val *o = yyjson_arr_get(ba, i);
+            if (!o || !yyjson_is_obj(o)) continue;
+            fleet_bench_entry_t be;
+            const char *why = NULL;
+            if (!bench_entry_parse(o, &be, &why)) {
+                fprintf(stderr, "[FLEET] state-file: skipping benchmark "
+                        "entry (%s)\n", why ? why : "bad");
+                continue;
+            }
+            if (!be.source[0])
+                snprintf(be.source, sizeof be.source, "local");
+            yyjson_val *uv = yyjson_obj_get(o, "updated_at");
+            if (uv && yyjson_is_uint(uv))
+                be.updated_at = yyjson_get_uint(uv);
+            else if (uv && yyjson_is_sint(uv) && yyjson_get_sint(uv) >= 0)
+                be.updated_at = (uint64_t)yyjson_get_sint(uv);
+            if (bench_upsert(&be) != 0) {
+                fprintf(stderr, "[FLEET] state-file: benchmark store full "
+                        "(max %u), rest skipped\n", FLEET_HUB_BENCH_MAX);
+                break;
+            }
+        }
+    }
+
+    /* benchmark sharing prefs (optional; defaults are private/opt-out) */
+    yyjson_val *bp = yyjson_obj_get(root, "bench_prefs");
+    if (bp && yyjson_is_obj(bp)) {
+        yyjson_val *v = yyjson_obj_get(bp, "share_public");
+        if (v && yyjson_is_bool(v))
+            H.bench_prefs.share_public = yyjson_get_bool(v);
+        else if (v)
+            fprintf(stderr, "[FLEET] state-file: ignoring non-bool "
+                    "bench_prefs.share_public\n");
+        v = yyjson_obj_get(bp, "use_public_fallback");
+        if (v && yyjson_is_bool(v))
+            H.bench_prefs.use_public_fallback = yyjson_get_bool(v);
+        else if (v)
+            fprintf(stderr, "[FLEET] state-file: ignoring non-bool "
+                    "bench_prefs.use_public_fallback\n");
+        v = yyjson_obj_get(bp, "public_db_url");
+        if (v && yyjson_is_str(v)) {
+            size_t l = yyjson_get_len(v);
+            char url[256];
+            if (l < sizeof url) {
+                memcpy(url, yyjson_get_str(v), l);
+                url[l] = '\0';
+                if (bench_url_valid(url))
+                    snprintf(H.bench_prefs.public_db_url,
+                             sizeof H.bench_prefs.public_db_url, "%s", url);
+                else
+                    fprintf(stderr, "[FLEET] state-file: ignoring invalid "
+                            "bench_prefs.public_db_url\n");
+            } else {
+                fprintf(stderr, "[FLEET] state-file: ignoring oversized "
+                        "bench_prefs.public_db_url\n");
+            }
+        } else if (v) {
+            fprintf(stderr, "[FLEET] state-file: ignoring non-string "
+                    "bench_prefs.public_db_url\n");
+        }
+    }
+
     /* admin password hash (never load or persist plaintext passwords) */
     yyjson_val *adm = yyjson_obj_get(root, "admin");
     if (adm && yyjson_is_obj(adm)) {
@@ -3319,6 +3649,28 @@ static bool state_save(void)
         if (!rv || !yyjson_mut_arr_add_val(ra, rv)) oom = 1;
     }
     free(tbuf);
+
+    /* private benchmark registry + sharing prefs (MS1) */
+    yyjson_mut_val *ba = NULL;
+    if (!oom) {
+        ba = yyjson_mut_obj_add_arr(doc, root, "benchmarks");
+        if (!ba) oom = 1;
+    }
+    for (uint32_t i = 0; i < H.bench_count && !oom; ++i)
+        bench_add_json(doc, ba, &H.bench[i]);
+
+    if (!oom) {
+        yyjson_mut_val *bp = yyjson_mut_obj_add_obj(doc, root,
+                                                    "bench_prefs");
+        oom = !bp ||
+              !yyjson_mut_obj_add_bool(doc, bp, "share_public",
+                                       H.bench_prefs.share_public) ||
+              !yyjson_mut_obj_add_bool(doc, bp, "use_public_fallback",
+                                       H.bench_prefs.use_public_fallback) ||
+              !yyjson_mut_obj_add_strn(doc, bp, "public_db_url",
+                                       H.bench_prefs.public_db_url,
+                                       strlen(H.bench_prefs.public_db_url));
+    }
 
     if (!oom && H.admin_ready) {
         yyjson_mut_val *adm = yyjson_mut_obj_add_obj(doc, root, "admin");
@@ -3755,6 +4107,427 @@ static void h_flights_post(conn_t *c, const char *body, size_t blen)
     int ol = snprintf(out, sizeof out,
                       "{\"ok\":true,\"count\":%u}", H.flight_count);
     respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
+/* ------------------------------------------- benchmark registry handlers */
+
+/* Error bodies are built from internal token literals only (never user text). */
+static void respond_err_token(conn_t *c, int code, const char *token)
+{
+    char eb[96];
+    snprintf(eb, sizeof eb, "{\"error\":\"%s\"}", token);
+    respond(c, code, CT_JSON, eb, strlen(eb), NULL);
+}
+
+static void bench_prefs_add_json(yyjson_mut_doc *doc, yyjson_mut_val *obj)
+{
+    yyjson_mut_obj_add_bool(doc, obj, "share_public",
+                            H.bench_prefs.share_public);
+    yyjson_mut_obj_add_bool(doc, obj, "use_public_fallback",
+                            H.bench_prefs.use_public_fallback);
+    yyjson_mut_obj_add_strn(doc, obj, "public_db_url",
+                            H.bench_prefs.public_db_url,
+                            strlen(H.bench_prefs.public_db_url));
+}
+
+/* GET /api/v1/benchmarks — private registry + sharing prefs (web auth). */
+static void h_benchmarks_get(conn_t *c)
+{
+    /* Private registry: never expose it to public/demo proxied requests. */
+    if (H.cfg.read_only_proxy && c->have_xff) {
+        static const char err[] = "{\"error\":\"read_only_demo\"}";
+        respond(c, 403, CT_JSON, err, sizeof err - 1, NULL);
+        return;
+    }
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val *prefs = yyjson_mut_obj_add_obj(doc, root, "prefs");
+    yyjson_mut_val *arr = yyjson_mut_obj_add_arr(doc, root, "benchmarks");
+    if (!prefs || !arr) goto oom;
+    bench_prefs_add_json(doc, prefs);
+    yyjson_mut_obj_add_uint(doc, root, "count", H.bench_count);
+    for (uint32_t i = 0; i < H.bench_count; ++i)
+        bench_add_json(doc, arr, &H.bench[i]);
+
+    {
+        size_t len = 0;
+        char *s = yyjson_mut_write(doc, 0, &len);
+        if (!s) goto oom;
+        respond(c, 200, CT_JSON, s, len, NULL);
+        free(s);
+    }
+    yyjson_mut_doc_free(doc);
+    return;
+oom:
+    yyjson_mut_doc_free(doc);
+    respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+}
+
+/* POST /api/v1/benchmarks/report — worker HMAC-signed or admin-auth upsert
+ * of one entry or {"benchmarks":[...]} (max 64 per request). Upsert key is
+ * (node_id, device_key, algo); all fields are validated before any write so
+ * a malformed batch is rejected atomically. */
+static void h_benchmark_report(conn_t *c, const char *body, size_t blen)
+{
+    const uint8_t *sign_key = NULL;
+    bool worker_ok = verify_worker_sig(c, body, blen, &sign_key);
+    bool admin_ok = false;
+    if (!worker_ok) {
+        if (!auth_web(c)) {
+            respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+            return;
+        }
+        if (!auth_admin_touch(c)) {
+            respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED,
+                    strlen(ERR_ADMIN_LOCKED), NULL);
+            return;
+        }
+        admin_ok = true;
+    }
+    (void)sign_key;
+    (void)admin_ok;
+
+    if (blen == 0 || blen > BODY_MAX) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+
+    fleet_bench_entry_t entries[FLEET_BENCH_REPORT_BATCH_MAX];
+    size_t n = 0;
+    int rc = 0;
+    const char *err = "bad_request";
+    const char *why = NULL;
+
+    yyjson_val *batch = yyjson_obj_get(root, "benchmarks");
+    if (batch) {
+        if (!yyjson_is_arr(batch)) {
+            rc = 400;
+        } else {
+            size_t cnt = yyjson_arr_size(batch);
+            if (cnt == 0) rc = 400;
+            else if (cnt > FLEET_BENCH_REPORT_BATCH_MAX) {
+                rc = 400;
+                err = "too_many";
+            } else {
+                for (size_t i = 0; i < cnt; ++i) {
+                    yyjson_val *o = yyjson_arr_get(batch, i);
+                    if (!bench_entry_parse(o, &entries[i], &why)) {
+                        rc = 400;
+                        err = why ? why : "bad_request";
+                        break;
+                    }
+                    n++;
+                }
+            }
+        }
+    } else if (!bench_entry_parse(root, &entries[0], &why)) {
+        rc = 400;
+        err = why ? why : "bad_request";
+    } else {
+        n = 1;
+    }
+
+    /* Node must be known to the hub (online, stale or remembered). */
+    for (size_t i = 0; i < n && !rc; ++i) {
+        uint8_t nid[FLEET_NODE_ID_LEN];
+        if (fleet_hex_to_id(entries[i].node_id_hex, nid) != FLEET_OK ||
+            !node_find(nid)) {
+            rc = 404;
+            err = "unknown_rig";
+        }
+    }
+
+    /* Capacity check before applying so a full store is atomic too. */
+    if (!rc) {
+        uint32_t added = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (bench_find(entries[i].node_id_hex, entries[i].device_key,
+                           entries[i].algo))
+                continue;
+            bool dup = false;
+            for (size_t j = 0; j < i; ++j) {
+                if (strcmp(entries[j].node_id_hex,
+                           entries[i].node_id_hex) == 0 &&
+                    strcmp(entries[j].device_key,
+                           entries[i].device_key) == 0 &&
+                    strcmp(entries[j].algo, entries[i].algo) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) added++;
+        }
+        if (H.bench_count + added > FLEET_HUB_BENCH_MAX) {
+            rc = 400;
+            err = "store_full";
+        }
+    }
+    yyjson_doc_free(doc);
+
+    if (rc != 0) {
+        respond_err_token(c, rc, err);
+        return;
+    }
+
+    const char *def_src = (admin_ok && !worker_ok) ? "manual" : "local";
+    for (size_t i = 0; i < n; ++i) {
+        if (!entries[i].source[0])
+            snprintf(entries[i].source, sizeof entries[i].source, "%s",
+                     def_src);
+        entries[i].updated_at = wall_ms();
+        if (bench_upsert(&entries[i]) != 0) {
+            respond_err_token(c, 400, "store_full");
+            return;
+        }
+    }
+    if (n) {
+        H.state_dirty = true;
+        state_save();
+    }
+
+    char out[128];
+    int ol = snprintf(out, sizeof out,
+                      "{\"ok\":true,\"upserted\":%zu,\"total\":%u}",
+                      n, H.bench_count);
+    respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
+/* DELETE /api/v1/benchmarks — admin-auth clear for a rig (optionally
+ * narrowed by device_key/algo) or {"all":true} to wipe the private store. */
+static void h_benchmarks_delete(conn_t *c, const char *body, size_t blen)
+{
+    static const char err_bad[] = "{\"error\":\"bad_request\"}";
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = root && yyjson_is_obj(root);
+    bool all = false;
+    char hex[2 * FLEET_NODE_ID_LEN + 1] = "";
+    char dkey[FLEET_BENCH_DEVICE_KEY_MAX] = "";
+    char algo[FLEET_BENCH_ALGO_MAX] = "";
+    if (ok) {
+        yyjson_val *v;
+        if ((v = yyjson_obj_get(root, "all"))) {
+            if (!yyjson_is_bool(v)) ok = false;
+            else all = yyjson_get_bool(v);
+        }
+        if ((v = yyjson_obj_get(root, "id")) ||
+            (v = yyjson_obj_get(root, "node_id"))) {
+            if (!yyjson_is_str(v) ||
+                yyjson_get_len(v) != 2 * FLEET_NODE_ID_LEN) ok = false;
+            else {
+                memcpy(hex, yyjson_get_str(v), 2 * FLEET_NODE_ID_LEN);
+                hex[2 * FLEET_NODE_ID_LEN] = '\0';
+            }
+        }
+        if ((v = yyjson_obj_get(root, "device_key"))) {
+            size_t l = yyjson_is_str(v) ? yyjson_get_len(v) : 0;
+            if (!yyjson_is_str(v) || l == 0 || l >= sizeof dkey) ok = false;
+            else {
+                memcpy(dkey, yyjson_get_str(v), l);
+                dkey[l] = '\0';
+                if (!bench_device_key_valid(dkey)) ok = false;
+            }
+        }
+        if ((v = yyjson_obj_get(root, "algo"))) {
+            size_t l = yyjson_is_str(v) ? yyjson_get_len(v) : 0;
+            if (!yyjson_is_str(v) || l == 0 || l >= sizeof algo ||
+                !algo_known(yyjson_get_str(v))) {
+                ok = false;
+            } else {
+                memcpy(algo, yyjson_get_str(v), l);
+                algo[l] = '\0';
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    uint8_t nid[FLEET_NODE_ID_LEN];
+    if (ok) {
+        if (all) {
+            if (hex[0] || dkey[0] || algo[0]) ok = false;
+        } else {
+            if (!hex[0] || fleet_hex_to_id(hex, nid) != FLEET_OK)
+                ok = false;
+            else
+                fleet_id_to_hex(nid, hex);
+        }
+    }
+    if (!ok) {
+        respond(c, 400, CT_JSON, err_bad, strlen(err_bad), NULL);
+        return;
+    }
+
+    uint32_t removed = 0, w = 0;
+    for (uint32_t i = 0; i < H.bench_count; ++i) {
+        const fleet_bench_entry_t *e = &H.bench[i];
+        bool match = all ||
+            (strcmp(e->node_id_hex, hex) == 0 &&
+             (!dkey[0] || strcmp(e->device_key, dkey) == 0) &&
+             (!algo[0] || strcmp(e->algo, algo) == 0));
+        if (match) {
+            removed++;
+            continue;
+        }
+        if (w != i) H.bench[w] = H.bench[i];
+        w++;
+    }
+    H.bench_count = w;
+    if (removed) {
+        H.state_dirty = true;
+        state_save();
+    }
+    char out[128];
+    int ol = snprintf(out, sizeof out,
+                      "{\"ok\":true,\"removed\":%u,\"total\":%u}",
+                      removed, H.bench_count);
+    respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
+/* POST /api/v1/benchmarks/prefs — admin-auth update of the two public-DB
+ * opt-ins (both default false) and the public DB URL. */
+static void h_benchmark_prefs(conn_t *c, const char *body, size_t blen)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    fleet_bench_prefs_t np = H.bench_prefs;
+    bool any = false;
+    const char *err = "bad_request";
+    int rc = 0;
+    if (!root || !yyjson_is_obj(root)) {
+        rc = 400;
+    } else {
+        yyjson_val *v;
+        if ((v = yyjson_obj_get(root, "share_public"))) {
+            if (!yyjson_is_bool(v)) rc = 400;
+            else {
+                np.share_public = yyjson_get_bool(v);
+                any = true;
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "use_public_fallback"))) {
+            if (!yyjson_is_bool(v)) rc = 400;
+            else {
+                np.use_public_fallback = yyjson_get_bool(v);
+                any = true;
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "public_db_url"))) {
+            if (!yyjson_is_str(v)) {
+                rc = 400;
+            } else {
+                size_t l = yyjson_get_len(v);
+                if (l >= sizeof np.public_db_url) {
+                    rc = 400;
+                    err = "bad_url";
+                } else if (l == 0) {
+                    snprintf(np.public_db_url, sizeof np.public_db_url,
+                             "%s", FLEET_DEFAULT_PUBLIC_BENCH_URL);
+                    any = true;
+                } else {
+                    char url[256];
+                    memcpy(url, yyjson_get_str(v), l);
+                    url[l] = '\0';
+                    if (!bench_url_valid(url)) {
+                        rc = 400;
+                        err = "bad_url";
+                    } else {
+                        snprintf(np.public_db_url,
+                                 sizeof np.public_db_url, "%s", url);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if (!rc && !any) rc = 400;
+    }
+    yyjson_doc_free(doc);
+    if (rc != 0) {
+        respond_err_token(c, rc, err);
+        return;
+    }
+    H.bench_prefs = np;
+    H.state_dirty = true;
+    state_save();
+
+    yyjson_mut_doc *out = yyjson_mut_doc_new(NULL);
+    if (!out) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *r = yyjson_mut_obj(out);
+    yyjson_mut_doc_set_root(out, r);
+    yyjson_mut_obj_add_bool(out, r, "ok", true);
+    yyjson_mut_val *po = yyjson_mut_obj_add_obj(out, r, "prefs");
+    if (!po) {
+        yyjson_mut_doc_free(out);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    bench_prefs_add_json(out, po);
+    {
+        size_t len = 0;
+        char *s = yyjson_mut_write(out, 0, &len);
+        yyjson_mut_doc_free(out);
+        if (!s) {
+            respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+            return;
+        }
+        respond(c, 200, CT_JSON, s, len, NULL);
+        free(s);
+    }
 }
 
 /* --------------------------------------------------------- route handlers */
@@ -5252,9 +6025,13 @@ static void handle_request(conn_t *c)
         h_heartbeat(c, body, blen);
         return;
     }
-    if (H.cfg.read_only_proxy && c->have_xff && c->method == M_POST &&
+    if (H.cfg.read_only_proxy && c->have_xff &&
+        (c->method == M_POST || c->method == M_DELETE) &&
         (strcmp(p, "/api/v1/cmd") == 0 || strcmp(p, "/api/v1/flights") == 0 ||
          strcmp(p, "/api/v1/rig/delete") == 0 || strcmp(p, "/api/v1/rig/pin") == 0 ||
+         strcmp(p, "/api/v1/benchmarks") == 0 ||
+         strcmp(p, "/api/v1/benchmarks/report") == 0 ||
+         strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
          strcmp(p, "/api/v1/login") == 0 ||
          strcmp(p, "/api/v1/admin/unlock") == 0 ||
          strcmp(p, "/api/v1/admin/lock") == 0 ||
@@ -5306,6 +6083,24 @@ static void handle_request(conn_t *c)
         h_pin_check(c, body, blen);
         return;
     }
+    if (c->method == M_GET && strcmp(p, "/api/v1/benchmarks") == 0) {
+        h_benchmarks_get(c);
+        return;
+    }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/benchmarks/report") == 0) {
+        h_benchmark_report(c, body, blen);
+        return;
+    }
+    if (c->method == M_DELETE && strcmp(p, "/api/v1/benchmarks") == 0) {
+        h_benchmarks_delete(c, body, blen);
+        return;
+    }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/benchmarks/prefs") == 0) {
+        h_benchmark_prefs(c, body, blen);
+        return;
+    }
     if (c->method == M_GET && strcmp(p, "/api/v1/content-update") == 0) {
         h_content_update_get(c);
         return;
@@ -5335,6 +6130,9 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/rig/delete") == 0 ||
         strcmp(p, "/api/v1/rig/pin") == 0 ||
         strcmp(p, "/api/v1/rig/pin/check") == 0 ||
+        strcmp(p, "/api/v1/benchmarks") == 0 ||
+        strcmp(p, "/api/v1/benchmarks/report") == 0 ||
+        strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
         strcmp(p, "/api/v1/content-update") == 0 ||
         strcmp(p, "/api/v1/content-update/check") == 0 ||
         strcmp(p, "/api/v1/content-update/apply") == 0 ||
@@ -5646,6 +6444,10 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
     H.stale_ms = FLEET_HUB_DEFAULT_STALE_MS;
     H.offline_ms = FLEET_HUB_DEFAULT_OFFLINE_MS;
     H.admin_idle_ms = ADMIN_IDLE_TTL_MS;
+    H.bench_prefs.share_public = false;
+    H.bench_prefs.use_public_fallback = false;
+    snprintf(H.bench_prefs.public_db_url, sizeof H.bench_prefs.public_db_url,
+             "%s", FLEET_DEFAULT_PUBLIC_BENCH_URL);
 
     /* test hook (documented in fleet_hub.h): scale thresholds for suites */
     const char *e = getenv("FLEET_STALE_MS");

@@ -27,6 +27,41 @@
 #define FLEET_HUB_DEFAULT_OFFLINE_MS 60000u
 #define FLEET_DEFAULT_UPDATE_URL "https://htn-dl.foztor.net/fleet/content-manifest.json"
 
+/* ---- Yield / Gross-Profit benchmark registry (MS1) ---------------------- */
+/* Private-by-default per-rig/per-device benchmark results. Persisted in the
+ * hub state file under "benchmarks" + "bench_prefs". Nothing here is ever
+ * uploaded off-hub unless bench_prefs.share_public is explicitly enabled. */
+#define FLEET_HUB_BENCH_MAX            512u
+#define FLEET_BENCH_NODE_HEX_LEN       33u  /* 32 hex chars + NUL            */
+#define FLEET_BENCH_DEVICE_KEY_MAX     64u  /* "gpu:0" .. "gpu:31" or "cpu"  */
+#define FLEET_BENCH_DEVICE_MODEL_MAX   64u
+#define FLEET_BENCH_ALGO_MAX           32u
+#define FLEET_BENCH_SOURCE_MAX         16u  /* "local" | "manual" | "public" */
+#define FLEET_BENCH_REPORT_BATCH_MAX   64u
+#define FLEET_BENCH_DURATION_MAX_S     3600u
+#define FLEET_DEFAULT_PUBLIC_BENCH_URL \
+    "https://htn-dl.foztor.net/fleet/benchmarks.json"
+
+/* One benchmark result, keyed by (node_id_hex, device_key, algo). */
+typedef struct {
+    char     node_id_hex[FLEET_BENCH_NODE_HEX_LEN];
+    char     device_key[FLEET_BENCH_DEVICE_KEY_MAX]; /* "gpu:<n>" | "cpu" */
+    char     device_model[FLEET_BENCH_DEVICE_MODEL_MAX];
+    char     algo[FLEET_BENCH_ALGO_MAX];
+    double   rate_hs;
+    double   power_w;
+    uint32_t duration_s;
+    uint64_t updated_at; /* hub wall clock, epoch ms */
+    char     source[FLEET_BENCH_SOURCE_MAX]; /* "local" | "manual" | "public" */
+} fleet_bench_entry_t;
+
+/* User-controlled benchmark sharing preferences. Both opt-ins default false. */
+typedef struct {
+    bool share_public;
+    bool use_public_fallback;
+    char public_db_url[256];
+} fleet_bench_prefs_t;
+
 typedef struct {
     char     bind_host[64]; /* default "127.0.0.1" */
     uint16_t port;          /* default 8440 */
