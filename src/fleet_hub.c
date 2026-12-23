@@ -408,6 +408,12 @@ typedef struct {
 #define CONTENT_COINS_MAX_BYTES (128u * 1024u)
 #define CONTENT_MAX_COINS       64u
 #define CONTENT_MAX_PAIRS       128u
+/* MS5 public community benchmark fallback cache (RAM only, opt-in). */
+#define FLEET_HUB_PUBLIC_BENCH_MAX       1024u
+#define FLEET_HUB_PUBLIC_BENCH_MAX_BYTES (512u * 1024u)
+#define FLEET_PUBLIC_BENCH_FIRST_MS      2000u
+#define FLEET_PUBLIC_BENCH_INTERVAL_MS   300000u
+
 #define CONTENT_OVERRIDE_UI     "fleet_ui_override.html.gz"
 #define CONTENT_OVERRIDE_COINS  "fleet_coins_override.json"
 #define CONTENT_OVERRIDE_META   "content_meta.json"
@@ -482,6 +488,20 @@ typedef struct {
     fleet_bench_entry_t bench[FLEET_HUB_BENCH_MAX];
     uint32_t bench_count;
     fleet_bench_prefs_t bench_prefs;
+
+    /* MS5 public benchmark fallback cache (RAM only; never persisted). */
+    fleet_yield_public_bench_t public_bench[FLEET_HUB_PUBLIC_BENCH_MAX];
+    uint32_t public_bench_count;
+    uint64_t public_last_ok_ms;
+    uint64_t public_last_attempt_ms;
+    uint64_t public_next_check_ms;
+    uint64_t public_last_upload_ms;
+    bool public_ever_ok;
+    bool public_attempt_ok;
+    bool public_attempted;
+    char public_error[192];
+    char public_last_upload_error[192];
+    uint32_t public_last_uploaded;
 
     /* MS3 market/nethash cache + spec overrides (state_file) */
     coin_market_t market[FLEET_MARKET_MAX_COINS];
@@ -1406,10 +1426,11 @@ static bool content_resolve_url(const char *base, const char *rel,
     return true;
 }
 
-static int content_http_get(const char *url, const char *ca_file,
-                            unsigned char **out, size_t *out_len,
-                            size_t max_body, int *http_status,
-                            char *err, size_t errcap)
+static int content_http_request(const char *method, const char *url,
+                                const char *ca_file, const char *req_body,
+                                size_t req_body_len, unsigned char **out,
+                                size_t *out_len, size_t max_body,
+                                int *http_status, char *err, size_t errcap)
 {
     *out = NULL;
     *out_len = 0;
@@ -1469,35 +1490,64 @@ static int content_http_get(const char *url, const char *ca_file,
         }
     }
     char req[2048];
-    int rlen = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s%s%s\r\nUser-Agent: hooxpu-hub/%s\r\n"
-        "Accept: application/json, application/octet-stream\r\n"
-        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        path, host,
-        (use_tls && strcmp(port, "443") != 0) ||
-            (!use_tls && strcmp(port, "80") != 0) ? ":" : "",
-        (use_tls && strcmp(port, "443") != 0) ||
-            (!use_tls && strcmp(port, "80") != 0) ? port : "",
-        FL_HUB_VERSION);
+    bool is_post = method && strcmp(method, "POST") == 0;
+    int rlen;
+    if (is_post) {
+        rlen = snprintf(req, sizeof req,
+            "POST %s HTTP/1.1\r\nHost: %s%s%s\r\n"
+            "User-Agent: hooxpu-hub/%s\r\n"
+            "Accept: application/json\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            path, host,
+            (use_tls && strcmp(port, "443") != 0) ||
+                (!use_tls && strcmp(port, "80") != 0) ? ":" : "",
+            (use_tls && strcmp(port, "443") != 0) ||
+                (!use_tls && strcmp(port, "80") != 0) ? port : "",
+            FL_HUB_VERSION, req_body_len);
+    } else {
+        rlen = snprintf(req, sizeof req,
+            "GET %s HTTP/1.1\r\nHost: %s%s%s\r\n"
+            "User-Agent: hooxpu-hub/%s\r\n"
+            "Accept: application/json, application/octet-stream\r\n"
+            "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            path, host,
+            (use_tls && strcmp(port, "443") != 0) ||
+                (!use_tls && strcmp(port, "80") != 0) ? ":" : "",
+            (use_tls && strcmp(port, "443") != 0) ||
+                (!use_tls && strcmp(port, "80") != 0) ? port : "",
+            FL_HUB_VERSION);
+    }
     if (rlen < 0 || (size_t)rlen >= sizeof req) {
         if (err && errcap) snprintf(err, errcap, "HTTP request too long");
         if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
         close(fd);
         return -1;
     }
-    size_t sent = 0;
-    while (sent < (size_t)rlen) {
-        ssize_t w = ssl ? SSL_write(ssl, req + sent, rlen - (int)sent)
-                        : send(fd, req + sent, (size_t)rlen - sent,
-                               MSG_NOSIGNAL);
+    size_t hdr_sent = 0;
+    const unsigned char *send_p = (const unsigned char *)req;
+    size_t send_left = (size_t)rlen;
+    bool sending_body = false;
+    while (send_left > 0) {
+        ssize_t w = ssl ? SSL_write(ssl, send_p, (int)send_left)
+                        : send(fd, send_p, send_left, MSG_NOSIGNAL);
         if (w <= 0) {
             if (err && errcap) snprintf(err, errcap, "HTTP send failed");
             if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
             close(fd);
             return -1;
         }
-        sent += (size_t)w;
+        hdr_sent += (size_t)w;
+        send_p += w;
+        send_left -= (size_t)w;
+        if (send_left == 0 && is_post && !sending_body && req_body_len > 0) {
+            sending_body = true;
+            send_p = (const unsigned char *)req_body;
+            send_left = req_body_len;
+        }
     }
+    (void)hdr_sent;
     cbuf_t raw = {0};
     size_t total_cap = max_body + 65536u + 4096u;
     for (;;) {
@@ -1646,6 +1696,26 @@ static int content_http_get(const char *url, const char *ca_file,
     *out = decoded;
     *out_len = body_len;
     return 0;
+}
+
+static int content_http_get(const char *url, const char *ca_file,
+                            unsigned char **out, size_t *out_len,
+                            size_t max_body, int *http_status,
+                            char *err, size_t errcap)
+{
+    return content_http_request("GET", url, ca_file, NULL, 0, out, out_len,
+                                max_body, http_status, err, errcap);
+}
+
+static int content_http_post_json(const char *url, const char *ca_file,
+                                  const char *body, size_t body_len,
+                                  unsigned char **out, size_t *out_len,
+                                  size_t max_body, int *http_status,
+                                  char *err, size_t errcap)
+{
+    return content_http_request("POST", url, ca_file, body, body_len,
+                                out, out_len, max_body, http_status,
+                                err, errcap);
 }
 
 static bool content_fetch_manifest(content_manifest_t *out,
@@ -3272,6 +3342,331 @@ static void bench_add_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     yyjson_mut_obj_add_uint(doc, o, "duration_s", e->duration_s);
     yyjson_mut_obj_add_uint(doc, o, "updated_at", e->updated_at);
     yyjson_mut_obj_add_strn(doc, o, "source", e->source, strlen(e->source));
+}
+
+/* --------------------------------------- public benchmark sync (MS5) */
+
+static void public_bench_clear(void)
+{
+    H.public_bench_count = 0;
+}
+
+static uint64_t public_bench_interval_ms(void)
+{
+    const char *e = getenv("FLEET_PUBLIC_BENCH_INTERVAL_MS");
+    if (e && *e) {
+        unsigned long long v = strtoull(e, NULL, 10);
+        if (v >= 1000ull && v <= 86400000ull) return v;
+    }
+    return FLEET_PUBLIC_BENCH_INTERVAL_MS;
+}
+
+static uint64_t public_bench_first_ms(void)
+{
+    const char *e = getenv("FLEET_PUBLIC_BENCH_FIRST_MS");
+    if (e && *e) {
+        unsigned long long v = strtoull(e, NULL, 10);
+        if (v >= 100ull && v <= 60000ull) return v;
+    }
+    return FLEET_PUBLIC_BENCH_FIRST_MS;
+}
+
+static const char *public_bench_status_str(void)
+{
+    if (!H.bench_prefs.use_public_fallback) return "disabled";
+    if (!H.public_attempted)
+        return H.public_ever_ok ? "stale" : "idle";
+    if (!H.public_attempt_ok)
+        return H.public_ever_ok ? "stale" : "error";
+    if (H.public_last_ok_ms &&
+        H.now_ms > H.public_last_ok_ms + public_bench_interval_ms() * 3ull)
+        return "stale";
+    return "ok";
+}
+
+static node_slot_t *node_find_hex(const char *hex)
+{
+    if (!hex || strlen(hex) != 2 * FLEET_NODE_ID_LEN) return NULL;
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (fleet_hex_to_id(hex, id) != FLEET_OK) return NULL;
+    return node_find(id);
+}
+
+/* Parses a community DB payload: either a bare array of records or
+ * {"v":1,"benchmarks":[...]}. Per record only device_model/algo/rate_hs/
+ * power_w are used; malformed rows are skipped. */
+static bool public_bench_parse(const char *buf, size_t len,
+                               fleet_yield_public_bench_t *out, size_t max,
+                               size_t *out_count, char *err, size_t errcap)
+{
+    *out_count = 0;
+    yyjson_doc *doc = yyjson_read(buf, len, 0);
+    if (!doc) {
+        if (err && errcap) snprintf(err, errcap, "invalid JSON");
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *arr = NULL;
+    if (root && yyjson_is_arr(root)) {
+        arr = root;
+    } else if (root && yyjson_is_obj(root)) {
+        arr = yyjson_obj_get(root, "benchmarks");
+    }
+    if (!arr || !yyjson_is_arr(arr)) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "missing benchmarks array");
+        return false;
+    }
+    size_t cnt = yyjson_arr_size(arr);
+    if (cnt > max) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "too many public benchmarks");
+        return false;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < cnt; ++i) {
+        yyjson_val *o = yyjson_arr_get(arr, i);
+        if (!o || !yyjson_is_obj(o)) continue;
+        yyjson_val *mv = yyjson_obj_get(o, "device_model");
+        yyjson_val *av = yyjson_obj_get(o, "algo");
+        yyjson_val *rv = yyjson_obj_get(o, "rate_hs");
+        if (!mv || !yyjson_is_str(mv) || !av || !yyjson_is_str(av) ||
+            !rv || !yyjson_is_num(rv))
+            continue;
+        size_t ml = yyjson_get_len(mv), al = yyjson_get_len(av);
+        if (ml == 0 || ml >= sizeof out[n].device_model ||
+            al == 0 || al >= sizeof out[n].algo)
+            continue;
+        char algo[FLEET_BENCH_ALGO_MAX];
+        memcpy(algo, yyjson_get_str(av), al);
+        algo[al] = '\0';
+        if (!algo_known(algo)) continue;
+        double rate = yyjson_get_num(rv);
+        if (!(rate > 0.0 && rate <= 1e18)) continue;
+        double power = 0.0;
+        yyjson_val *pv = yyjson_obj_get(o, "power_w");
+        if (pv && !yyjson_is_null(pv)) {
+            if (!yyjson_is_num(pv)) continue;
+            power = yyjson_get_num(pv);
+            if (!(power >= 0.0 && power <= 1e6)) continue;
+        }
+        fleet_yield_public_bench_t *d = &out[n];
+        memset(d, 0, sizeof *d);
+        memcpy(d->device_model, yyjson_get_str(mv), ml);
+        d->device_model[ml] = '\0';
+        snprintf(d->algo, sizeof d->algo, "%s", algo);
+        d->rate_hs = rate;
+        d->power_w = power;
+        n++;
+    }
+    yyjson_doc_free(doc);
+    if (n == 0) {
+        if (err && errcap) snprintf(err, errcap, "no valid public benchmarks");
+        return false;
+    }
+    *out_count = n;
+    return true;
+}
+
+static int public_bench_fetch_now(char *err, size_t errcap)
+{
+    if (!H.bench_prefs.use_public_fallback) {
+        public_bench_clear();
+        if (err && errcap) snprintf(err, errcap, "public_fallback_disabled");
+        return -1;
+    }
+    const char *url = H.bench_prefs.public_db_url[0]
+                          ? H.bench_prefs.public_db_url
+                          : FLEET_DEFAULT_PUBLIC_BENCH_URL;
+    H.public_attempted = true;
+    H.public_last_attempt_ms = H.now_ms;
+    unsigned char *buf = NULL;
+    size_t len = 0;
+    int status = 0;
+    char lerr[160] = "";
+    int rc = content_http_get(url, H.cfg.update_ca_file, &buf, &len,
+                              FLEET_HUB_PUBLIC_BENCH_MAX_BYTES, &status,
+                              lerr, sizeof lerr);
+    if (rc != 0 || status != 200) {
+        if (err && errcap) {
+            if (rc != 0)
+                snprintf(err, errcap, "%s",
+                         lerr[0] ? lerr : "fetch failed");
+            else
+                snprintf(err, errcap, "HTTP %d", status);
+        }
+        H.public_attempt_ok = false;
+        snprintf(H.public_error, sizeof H.public_error, "%s",
+                 err && err[0] ? err : "public fetch failed");
+        free(buf);
+        return -1;
+    }
+    fleet_yield_public_bench_t *tmp =
+        calloc(FLEET_HUB_PUBLIC_BENCH_MAX, sizeof *tmp);
+    if (!tmp) {
+        free(buf);
+        H.public_attempt_ok = false;
+        snprintf(H.public_error, sizeof H.public_error, "out of memory");
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    size_t n = 0;
+    char perr[160] = "";
+    bool ok = public_bench_parse((const char *)buf, len, tmp,
+                                 FLEET_HUB_PUBLIC_BENCH_MAX, &n,
+                                 perr, sizeof perr);
+    free(buf);
+    if (!ok) {
+        free(tmp);
+        H.public_attempt_ok = false;
+        snprintf(H.public_error, sizeof H.public_error, "%s",
+                 perr[0] ? perr : "invalid public benchmark feed");
+        if (err && errcap)
+            snprintf(err, errcap, "%s",
+                     perr[0] ? perr : "invalid public benchmark feed");
+        return -1;
+    }
+    memcpy(H.public_bench, tmp, n * sizeof *tmp);
+    free(tmp);
+    H.public_bench_count = (uint32_t)n;
+    H.public_attempt_ok = true;
+    H.public_ever_ok = true;
+    H.public_last_ok_ms = H.now_ms;
+    H.public_error[0] = '\0';
+    return 0;
+}
+
+/* Uploads only anonymized records: device_model, algo, rate_hs, power_w,
+ * miner_version, os. Never node_id, device_key, hostname, bus_id, pool_url
+ * or IP addresses. */
+static int public_bench_upload_now(char *err, size_t errcap,
+                                   size_t *uploaded_out)
+{
+    if (uploaded_out) *uploaded_out = 0;
+    if (!H.bench_prefs.share_public) {
+        if (err && errcap) snprintf(err, errcap, "share_public_disabled");
+        return -1;
+    }
+    H.public_last_upload_ms = H.now_ms;
+    if (H.bench_count == 0) {
+        H.public_last_uploaded = 0;
+        H.public_last_upload_error[0] = '\0';
+        return 0;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool oom = !yyjson_mut_obj_add_uint(doc, root, "v", 1);
+    yyjson_mut_val *arr = oom ? NULL
+                              : yyjson_mut_obj_add_arr(doc, root,
+                                                       "benchmarks");
+    if (!arr) oom = true;
+    size_t records = 0;
+    for (uint32_t i = 0; !oom && i < H.bench_count; ++i) {
+        const fleet_bench_entry_t *e = &H.bench[i];
+        if (!(e->rate_hs > 0.0 && e->rate_hs <= 1e18)) continue;
+        yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
+        if (!o) { oom = true; break; }
+        const char *ver = FL_HUB_VERSION;
+        const char *os = "Linux";
+        node_slot_t *ns = node_find_hex(e->node_id_hex);
+        if (ns && ns->tele.version[0]) ver = ns->tele.version;
+        if (ns && ns->tele.os[0]) os = ns->tele.os;
+        if (!yyjson_mut_obj_add_strn(doc, o, "device_model",
+                                     e->device_model,
+                                     strlen(e->device_model)) ||
+            !yyjson_mut_obj_add_strn(doc, o, "algo", e->algo,
+                                     strlen(e->algo)) ||
+            !yyjson_mut_obj_add_real(doc, o, "rate_hs", e->rate_hs) ||
+            !yyjson_mut_obj_add_real(doc, o, "power_w", e->power_w) ||
+            !yyjson_mut_obj_add_strn(doc, o, "miner_version", ver,
+                                     strlen(ver)) ||
+            !yyjson_mut_obj_add_strn(doc, o, "os", os, strlen(os))) {
+            oom = true;
+            break;
+        }
+        records++;
+    }
+    size_t len = 0;
+    char *body = oom ? NULL : yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!body) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    const char *url = H.bench_prefs.public_db_url[0]
+                          ? H.bench_prefs.public_db_url
+                          : FLEET_DEFAULT_PUBLIC_BENCH_URL;
+    unsigned char *resp = NULL;
+    size_t resp_len = 0;
+    int status = 0;
+    char lerr[160] = "";
+    int rc = content_http_post_json(url, H.cfg.update_ca_file, body, len,
+                                    &resp, &resp_len, 64u * 1024u,
+                                    &status, lerr, sizeof lerr);
+    free(resp);
+    free(body);
+    if (rc != 0 || status < 200 || status >= 300) {
+        if (err && errcap) {
+            if (rc != 0)
+                snprintf(err, errcap, "%s",
+                         lerr[0] ? lerr : "upload failed");
+            else
+                snprintf(err, errcap, "HTTP %d", status);
+        }
+        snprintf(H.public_last_upload_error,
+                 sizeof H.public_last_upload_error, "%s",
+                 err && err[0] ? err : "public upload failed");
+        return -1;
+    }
+    H.public_last_uploaded = (uint32_t)records;
+    H.public_last_upload_error[0] = '\0';
+    if (uploaded_out) *uploaded_out = records;
+    return 0;
+}
+
+/* Manual/periodic sync helper: upload if share_public, fetch if
+ * use_public_fallback. Returns 0 only when every requested action worked. */
+static int public_bench_sync(char *err, size_t errcap, size_t *uploaded,
+                             size_t *fetched)
+{
+    if (uploaded) *uploaded = 0;
+    if (fetched) *fetched = 0;
+    if (!H.bench_prefs.share_public && !H.bench_prefs.use_public_fallback) {
+        if (err && errcap) snprintf(err, errcap, "sync_disabled");
+        return -1;
+    }
+    int rc = 0;
+    char first_err[160] = "";
+    if (H.bench_prefs.share_public) {
+        size_t up = 0;
+        char uerr[160] = "";
+        if (public_bench_upload_now(uerr, sizeof uerr, &up) != 0) {
+            rc = -1;
+            if (!first_err[0])
+                snprintf(first_err, sizeof first_err, "%s",
+                         uerr[0] ? uerr : "upload failed");
+        }
+        if (uploaded) *uploaded = up;
+    }
+    if (H.bench_prefs.use_public_fallback) {
+        char ferr[160] = "";
+        if (public_bench_fetch_now(ferr, sizeof ferr) != 0) {
+            rc = -1;
+            if (!first_err[0])
+                snprintf(first_err, sizeof first_err, "%s",
+                         ferr[0] ? ferr : "fetch failed");
+        } else if (fetched) {
+            *fetched = H.public_bench_count;
+        }
+    }
+    if (rc != 0 && err && errcap)
+        snprintf(err, errcap, "%s", first_err);
+    return rc;
 }
 
 /* ------------------------------------------- market/nethash feed (MS3) */
@@ -5013,7 +5408,17 @@ static void h_benchmark_prefs(conn_t *c, const char *body, size_t blen)
         respond_err_token(c, rc, err);
         return;
     }
+    bool prev_fb = H.bench_prefs.use_public_fallback;
+    bool url_changed =
+        strcmp(H.bench_prefs.public_db_url, np.public_db_url) != 0;
     H.bench_prefs = np;
+    if (!np.use_public_fallback) {
+        public_bench_clear();
+        H.public_next_check_ms = 0;
+    } else if (!prev_fb || url_changed) {
+        if (url_changed) public_bench_clear();
+        H.public_next_check_ms = H.now_ms + 1000ull;
+    }
     H.state_dirty = true;
     state_save();
 
@@ -5043,6 +5448,64 @@ static void h_benchmark_prefs(conn_t *c, const char *body, size_t blen)
         respond(c, 200, CT_JSON, s, len, NULL);
         free(s);
     }
+}
+
+/* POST /api/v1/benchmarks/sync — admin-auth manual sync/upload trigger.
+ * Returns 400 sync_disabled when both sharing opt-ins are false. */
+static void h_benchmark_sync(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (!H.bench_prefs.share_public && !H.bench_prefs.use_public_fallback) {
+        respond_err_token(c, 400, "sync_disabled");
+        return;
+    }
+    char err[192] = "";
+    size_t uploaded = 0, fetched = 0;
+    int rc = public_bench_sync(err, sizeof err, &uploaded, &fetched);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", rc == 0);
+    if (rc != 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "error", "sync_failed");
+        yyjson_mut_obj_add_strcpy(doc, root, "detail",
+                                  err[0] ? err : "sync failed");
+    }
+    yyjson_mut_obj_add_uint(doc, root, "uploaded", uploaded);
+    yyjson_mut_obj_add_uint(doc, root, "fetched", fetched);
+    yyjson_mut_obj_add_uint(doc, root, "public_count",
+                            H.public_bench_count);
+    yyjson_mut_obj_add_strcpy(doc, root, "public_status",
+                              public_bench_status_str());
+    yyjson_mut_obj_add_strcpy(doc, root, "public_last_error",
+                              H.public_error);
+    yyjson_mut_obj_add_bool(doc, root, "share_public",
+                            H.bench_prefs.share_public);
+    yyjson_mut_obj_add_bool(doc, root, "use_public_fallback",
+                            H.bench_prefs.use_public_fallback);
+    yyjson_mut_obj_add_strcpy(doc, root, "public_db_url",
+                              H.bench_prefs.public_db_url);
+    size_t len = 0;
+    char *s = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!s) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, rc == 0 ? 200 : 502, CT_JSON, s, len, NULL);
+    free(s);
 }
 
 /* POST /api/v1/rig/benchmark — admin-auth enqueue of FLEET_CMD_BENCHMARK
@@ -5445,8 +5908,10 @@ static void h_yield_get(conn_t *c)
     yin.coin_count = ncoins;
     yin.bench = H.bench;
     yin.bench_count = H.bench_count;
-    yin.public_bench = NULL;
-    yin.public_bench_count = 0;
+    yin.public_bench = H.bench_prefs.use_public_fallback
+                           ? H.public_bench : NULL;
+    yin.public_bench_count = H.bench_prefs.use_public_fallback
+                                 ? H.public_bench_count : 0;
     yin.use_public_fallback = H.bench_prefs.use_public_fallback;
     yin.rigs = rigs;
     yin.rig_count = nrigs;
@@ -5473,6 +5938,13 @@ static void h_yield_get(conn_t *c)
     yyjson_mut_obj_add_uint(doc, root, "now_ms", H.now_ms);
     yyjson_mut_obj_add_bool(doc, root, "use_public_fallback",
                             H.bench_prefs.use_public_fallback);
+    yyjson_mut_obj_add_uint(doc, root, "public_benchmarks_count",
+                            H.bench_prefs.use_public_fallback
+                                ? H.public_bench_count : 0);
+    yyjson_mut_obj_add_strcpy(doc, root, "public_status",
+                              public_bench_status_str());
+    yyjson_mut_obj_add_strcpy(doc, root, "public_last_error",
+                              H.public_error);
     yyjson_mut_obj_add_strcpy(doc, root, "market_status",
                               market_status_str());
     yyjson_mut_obj_add_real(doc, root, "current_gp_usd_day",
@@ -7267,6 +7739,7 @@ static void handle_request(conn_t *c)
          strcmp(p, "/api/v1/benchmarks") == 0 ||
          strcmp(p, "/api/v1/benchmarks/report") == 0 ||
          strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
+         strcmp(p, "/api/v1/benchmarks/sync") == 0 ||
          strcmp(p, "/api/v1/market/refresh") == 0 ||
          strcmp(p, "/api/v1/market/spec") == 0 ||
          strcmp(p, "/api/v1/login") == 0 ||
@@ -7342,6 +7815,11 @@ static void handle_request(conn_t *c)
         h_benchmark_prefs(c, body, blen);
         return;
     }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/benchmarks/sync") == 0) {
+        h_benchmark_sync(c);
+        return;
+    }
     if (c->method == M_GET && strcmp(p, "/api/v1/market") == 0) {
         h_market_get(c);
         return;
@@ -7391,6 +7869,7 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/benchmarks") == 0 ||
         strcmp(p, "/api/v1/benchmarks/report") == 0 ||
         strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
+        strcmp(p, "/api/v1/benchmarks/sync") == 0 ||
         strcmp(p, "/api/v1/market") == 0 ||
         strcmp(p, "/api/v1/market/refresh") == 0 ||
         strcmp(p, "/api/v1/market/spec") == 0 ||
@@ -7551,6 +8030,16 @@ static void tick(void)
         char merr[160] = "";
         if (market_fetch_now(merr, sizeof merr) != 0)
             fprintf(stderr, "[FLEET] market refresh failed: %s\n", merr);
+    }
+
+    /* periodic public benchmark fallback refresh (MS5, opt-in only) */
+    if (H.bench_prefs.use_public_fallback && H.public_next_check_ms &&
+        H.now_ms >= H.public_next_check_ms) {
+        H.public_next_check_ms = H.now_ms + public_bench_interval_ms();
+        char perr[160] = "";
+        if (public_bench_fetch_now(perr, sizeof perr) != 0)
+            fprintf(stderr, "[FLEET] public benchmark refresh failed: %s\n",
+                    perr[0] ? perr : "error");
     }
 
     /* periodic content-update phone-home (first check after 2 min so
@@ -7793,6 +8282,8 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
                      FLEET_DEFAULT_MARKET_URL);
         H.next_market_check_ms = mono_ms() + FLEET_MARKET_FIRST_MS;
     }
+    if (H.bench_prefs.use_public_fallback)
+        H.public_next_check_ms = mono_ms() + public_bench_first_ms();
 
     /* TLS 1.3 context (Sprint 2); -2 = TLS setup failure, -1 = socket/bind */
     if (cfg->tls) {
