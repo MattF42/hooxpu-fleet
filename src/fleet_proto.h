@@ -76,6 +76,9 @@ typedef struct {
     /* Additive optional field: independent CPU coin ticker (e.g. "MCA");
      * empty on older workers or when no CPU coin is configured. */
     char        cpu_algo[FLEET_NAME_MAX];
+    /* Additive optional CPU model string (e.g. "AMD Ryzen 9 5950X ..."),
+     * used by the MS4 yield engine for cross-rig CPU model matching. */
+    char        cpu_model[FLEET_NAME_MAX];
     char        drv[FLEET_NAME_MAX];
     uint32_t    gpu_count; /* <= FLEET_MAX_GPUS */
     fleet_gpu_t gpus[FLEET_MAX_GPUS];

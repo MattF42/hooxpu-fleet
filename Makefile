@@ -10,6 +10,7 @@ SRCS = \
 	src/hooxpu_hub_main.c \
 	src/fleet_hub.c \
 	src/fleet_proto.c \
+	src/fleet_yield.c \
 	src/fleet_crypto.c \
 	src/fleet_lan.c \
 	src/fleet_mdns.c \

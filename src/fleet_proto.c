@@ -291,6 +291,9 @@ int fleet_telemetry_to_json(const fleet_telemetry_t *t, char *buf,
     if (t->cpu_algo[0])
         yyjson_mut_obj_add_strn(doc, root, "cpu_algo", t->cpu_algo,
                                 strlen(t->cpu_algo));
+    if (t->cpu_model[0])
+        yyjson_mut_obj_add_strn(doc, root, "cpu_model", t->cpu_model,
+                                strlen(t->cpu_model));
     if (t->drv[0])
         yyjson_mut_obj_add_strn(doc, root, "drv", t->drv, strlen(t->drv));
 
@@ -385,6 +388,16 @@ static int telemetry_from_root(yyjson_val *root, fleet_telemetry_t *out)
             if (cl >= sizeof out->cpu_algo) return FLEET_ERR_RANGE;
             memcpy(out->cpu_algo, yyjson_get_str(ca), cl);
             out->cpu_algo[cl] = '\0';
+        }
+    }
+    {
+        yyjson_val *cm = yyjson_obj_get(root, "cpu_model");
+        if (cm && !yyjson_is_null(cm)) {
+            if (!yyjson_is_str(cm)) return FLEET_ERR_PARSE;
+            size_t ml = yyjson_get_len(cm);
+            if (ml >= sizeof out->cpu_model) return FLEET_ERR_RANGE;
+            memcpy(out->cpu_model, yyjson_get_str(cm), ml);
+            out->cpu_model[ml] = '\0';
         }
     }
     {

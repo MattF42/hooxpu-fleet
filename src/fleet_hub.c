@@ -27,6 +27,7 @@
 #include "fleet_hub.h"
 #include "fleet_proto.h"
 #include "fleet_coins.h" /* generated coin table (Sprint 3.5 §2.4) */
+#include "fleet_yield.h" /* MS4 gross yield calculator */
 
 /* Software version reported in /api/v1/fleet: the standalone hub build id
  * (HUB_BUILD_ID) or, when fleet_hub.c is linked into hooXpu, its build id. */
@@ -5321,6 +5322,265 @@ static void h_market_get(conn_t *c)
     free(s);
 }
 
+/* ------------------------------------------- gross yield handler (MS4) */
+
+static int yield_rig_sort_cmp(const void *a, const void *b)
+{
+    const fleet_yield_rig_in_t *x = (const fleet_yield_rig_in_t *)a;
+    const fleet_yield_rig_in_t *y = (const fleet_yield_rig_in_t *)b;
+    int rc = strcmp(x->node_id_hex, y->node_id_hex);
+    if (rc) return rc;
+    return strcmp(x->hostname, y->hostname);
+}
+
+/* GET /api/v1/yield — per-rig and per-device (GPU/CPU) gross-profit
+ * advisory built from active coins, the market cache, spec overrides,
+ * private benchmark results and live telemetry. Private data: blocked for
+ * proxied read-only/demo requests. */
+static void h_yield_get(conn_t *c)
+{
+    if (H.cfg.read_only_proxy && c->have_xff) {
+        static const char err[] = "{\"error\":\"read_only_demo\"}";
+        respond(c, 403, CT_JSON, err, sizeof err - 1, NULL);
+        return;
+    }
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    market_sync_active();
+
+    fleet_yield_coin_in_t coins[FLEET_YIELD_MAX_COINS];
+    size_t ncoins = 0;
+    uint64_t now_s = (uint64_t)time(NULL);
+    uint64_t stale_s = market_stale_ms() / 1000ull;
+    memset(coins, 0, sizeof coins);
+    for (size_t i = 0; i < FLEET_YIELD_MAX_COINS; ++i) {
+        const char *id = NULL, *display = NULL, *algo = NULL;
+        bool gpu = false, cpu = false;
+        if (!market_active_at(i, &id, &display, &algo, &gpu, &cpu)) break;
+        fleet_yield_coin_in_t *ci = &coins[ncoins++];
+        snprintf(ci->coin_id, sizeof ci->coin_id, "%s", id);
+        snprintf(ci->display, sizeof ci->display, "%s", display);
+        snprintf(ci->algo, sizeof ci->algo, "%s", algo);
+        ci->gpu = gpu;
+        ci->cpu = cpu;
+        const coin_market_t *e = market_find(id);
+        const fleet_coin_t *fc = fleet_coin_find(id);
+        double bt = e ? e->block_time_s : (fc ? fc->block_time_s : 0.0);
+        double br = e ? e->block_reward : (fc ? fc->block_reward : 0.0);
+        ci->block_time_s = bt;
+        ci->block_reward = br;
+        ci->emission_24h = e ? e->emission_24h
+                             : (bt > 0.0 ? (86400.0 / bt) * br : 0.0);
+        ci->nethash_hs = e ? e->nethash_hs : 0.0;
+        ci->price_usd = e ? e->price_usd : 0.0;
+        ci->listed = e ? e->listed : false;
+        bool stale = true;
+        if (e && e->fetched_at > 0) {
+            stale = e->stale ||
+                (stale_s && now_s > e->fetched_at + stale_s);
+        }
+        ci->stale = stale;
+        const fleet_spec_override_t *so = spec_find(id, false);
+        ci->spec_enabled = so ? so->spec_enabled
+                              : spec_default_enabled(id);
+        ci->spec_price_usd = so ? so->spec_price_usd : 0.0;
+        ci->nethash_override_hs = so ? so->nethash_override_hs : 0.0;
+    }
+
+    size_t nrigs = 0;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i)
+        if (H.nodes[i].used) nrigs++;
+
+    fleet_yield_rig_in_t *rigs = NULL;
+    if (nrigs) {
+        rigs = calloc(nrigs, sizeof *rigs);
+        if (!rigs) {
+            respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+            return;
+        }
+    }
+    size_t ri = 0;
+    for (size_t i = 0; i < FLEET_HUB_MAX_NODES; ++i) {
+        const node_slot_t *s = &H.nodes[i];
+        if (!s->used) continue;
+        fleet_yield_rig_in_t *r = &rigs[ri++];
+        fleet_id_to_hex(s->tele.node_id, r->node_id_hex);
+        snprintf(r->hostname, sizeof r->hostname, "%s", s->tele.hostname);
+        r->online = strcmp(node_status(s), "online") == 0;
+        snprintf(r->current_algo, sizeof r->current_algo, "%s",
+                 s->tele.algo);
+        uint32_t nd = 0;
+        for (uint32_t g = 0; g < s->tele.gpu_count &&
+                             nd + 1 < FLEET_YIELD_MAX_DEVICES; ++g) {
+            const fleet_gpu_t *tg = &s->tele.gpus[g];
+            fleet_yield_device_in_t *d = &r->devices[nd++];
+            snprintf(d->device_key, sizeof d->device_key, "gpu:%d", tg->id);
+            snprintf(d->device_model, sizeof d->device_model, "%s",
+                     tg->name);
+            d->is_cpu = false;
+            d->live_rate_hs = r->online ? (double)tg->rate_hs : 0.0;
+            d->live_power_w = r->online ? tg->power_w : 0.0;
+            snprintf(d->live_algo, sizeof d->live_algo, "%s", s->tele.algo);
+        }
+        if (nd < FLEET_YIELD_MAX_DEVICES) {
+            fleet_yield_device_in_t *d = &r->devices[nd++];
+            snprintf(d->device_key, sizeof d->device_key, "cpu");
+            snprintf(d->device_model, sizeof d->device_model, "%s",
+                     s->tele.cpu_model[0] ? s->tele.cpu_model : "CPU");
+            d->is_cpu = true;
+            d->live_rate_hs = r->online ? s->tele.cpu_khs * 1000.0 : 0.0;
+            d->live_power_w = 0.0;
+            snprintf(d->live_algo, sizeof d->live_algo, "%s",
+                     s->tele.cpu_algo);
+        }
+        r->device_count = nd;
+    }
+    if (nrigs > 1) qsort(rigs, nrigs, sizeof *rigs, yield_rig_sort_cmp);
+
+    fleet_yield_input_t yin;
+    memset(&yin, 0, sizeof yin);
+    yin.coins = coins;
+    yin.coin_count = ncoins;
+    yin.bench = H.bench;
+    yin.bench_count = H.bench_count;
+    yin.public_bench = NULL;
+    yin.public_bench_count = 0;
+    yin.use_public_fallback = H.bench_prefs.use_public_fallback;
+    yin.rigs = rigs;
+    yin.rig_count = nrigs;
+
+    fleet_yield_result_t yres;
+    memset(&yres, 0, sizeof yres);
+    if (fleet_yield_compute(&yin, &yres) != 0) {
+        free(rigs);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    free(rigs);
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        fleet_yield_free(&yres);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool oom = false;
+    yyjson_mut_obj_add_uint(doc, root, "v", FLEET_PROTO_VERSION);
+    yyjson_mut_obj_add_uint(doc, root, "now_ms", H.now_ms);
+    yyjson_mut_obj_add_bool(doc, root, "use_public_fallback",
+                            H.bench_prefs.use_public_fallback);
+    yyjson_mut_obj_add_strcpy(doc, root, "market_status",
+                              market_status_str());
+    yyjson_mut_obj_add_real(doc, root, "current_gp_usd_day",
+                            yres.current_gp_usd_day);
+    yyjson_mut_obj_add_real(doc, root, "best_gp_usd_day",
+                            yres.best_gp_usd_day);
+    yyjson_mut_obj_add_real(doc, root, "delta_usd_day",
+                            yres.delta_usd_day);
+    yyjson_mut_obj_add_real(doc, root, "delta_pct", yres.delta_pct);
+
+    yyjson_mut_val *rigs_json = yyjson_mut_obj_add_arr(doc, root, "rigs");
+    if (!rigs_json) oom = true;
+    for (size_t r = 0; !oom && r < yres.rig_count; ++r) {
+        const fleet_yield_rig_out_t *ro = &yres.rigs[r];
+        yyjson_mut_val *rj = yyjson_mut_arr_add_obj(doc, rigs_json);
+        if (!rj) { oom = true; break; }
+        yyjson_mut_obj_add_strcpy(doc, rj, "id", ro->node_id_hex);
+        yyjson_mut_obj_add_strcpy(doc, rj, "hostname", ro->hostname);
+        yyjson_mut_obj_add_bool(doc, rj, "online", ro->online);
+        yyjson_mut_obj_add_strcpy(doc, rj, "current_coin",
+                                  ro->current_coin);
+        yyjson_mut_obj_add_real(doc, rj, "current_gp_usd_day",
+                                ro->current_gp_usd_day);
+        yyjson_mut_obj_add_strcpy(doc, rj, "best_coin", ro->best_coin);
+        yyjson_mut_obj_add_real(doc, rj, "best_gp_usd_day",
+                                ro->best_gp_usd_day);
+        yyjson_mut_obj_add_real(doc, rj, "delta_usd_day",
+                                ro->delta_usd_day);
+        yyjson_mut_obj_add_real(doc, rj, "delta_pct", ro->delta_pct);
+        yyjson_mut_val *dj = yyjson_mut_obj_add_arr(doc, rj, "devices");
+        if (!dj) { oom = true; break; }
+        for (uint32_t d = 0; d < ro->device_count; ++d) {
+            const fleet_yield_device_out_t *dout = &ro->devices[d];
+            yyjson_mut_val *doj = yyjson_mut_arr_add_obj(doc, dj);
+            if (!doj) { oom = true; break; }
+            yyjson_mut_obj_add_strcpy(doc, doj, "device_key",
+                                      dout->device_key);
+            yyjson_mut_obj_add_strcpy(doc, doj, "device_model",
+                                      dout->device_model);
+            yyjson_mut_obj_add_bool(doc, doj, "is_cpu", dout->is_cpu);
+            yyjson_mut_obj_add_strcpy(doc, doj, "current_coin",
+                                      dout->current_coin);
+            yyjson_mut_obj_add_real(doc, doj, "current_gp_usd_day",
+                                    dout->current_gp_usd_day);
+            yyjson_mut_obj_add_strcpy(doc, doj, "best_coin",
+                                      dout->best_coin);
+            yyjson_mut_obj_add_real(doc, doj, "best_gp_usd_day",
+                                    dout->best_gp_usd_day);
+            yyjson_mut_obj_add_real(doc, doj, "delta_usd_day",
+                                    dout->delta_usd_day);
+            yyjson_mut_obj_add_real(doc, doj, "delta_pct",
+                                    dout->delta_pct);
+            bool has_rated = false;
+            for (uint32_t o = 0; o < dout->option_count; ++o) {
+                if (dout->options[o].rate_hs > 0.0 &&
+                    strcmp(dout->options[o].rate_source,
+                           "unbenchmarked") != 0) {
+                    has_rated = true;
+                    break;
+                }
+            }
+            yyjson_mut_obj_add_bool(doc, doj, "needs_benchmark",
+                                    !has_rated);
+            yyjson_mut_val *oj = yyjson_mut_obj_add_arr(doc, doj,
+                                                       "options");
+            if (!oj) { oom = true; break; }
+            for (uint32_t o = 0; o < dout->option_count; ++o) {
+                const fleet_yield_option_t *opt = &dout->options[o];
+                yyjson_mut_val *oobj = yyjson_mut_arr_add_obj(doc, oj);
+                if (!oobj) { oom = true; break; }
+                yyjson_mut_obj_add_strcpy(doc, oobj, "coin_id",
+                                          opt->coin_id);
+                yyjson_mut_obj_add_strcpy(doc, oobj, "display",
+                                          opt->display);
+                yyjson_mut_obj_add_strcpy(doc, oobj, "algo", opt->algo);
+                yyjson_mut_obj_add_real(doc, oobj, "rate_hs",
+                                        opt->rate_hs);
+                yyjson_mut_obj_add_strcpy(doc, oobj, "rate_source",
+                                          opt->rate_source);
+                yyjson_mut_obj_add_real(doc, oobj, "power_w",
+                                        opt->power_w);
+                yyjson_mut_obj_add_real(doc, oobj, "coins_day",
+                                        opt->coins_day);
+                yyjson_mut_obj_add_real(doc, oobj, "gp_usd_day",
+                                        opt->gp_usd_day);
+                yyjson_mut_obj_add_strcpy(doc, oobj, "market_status",
+                                          opt->market_status);
+            }
+        }
+    }
+    fleet_yield_free(&yres);
+
+    if (oom) {
+        yyjson_mut_doc_free(doc);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    size_t len = 0;
+    char *s = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!s) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 200, CT_JSON, s, len, NULL);
+    free(s);
+}
+
 static void h_market_refresh(conn_t *c)
 {
     if (!auth_web(c)) {
@@ -7094,6 +7354,10 @@ static void handle_request(conn_t *c)
         h_market_spec(c, body, blen);
         return;
     }
+    if (c->method == M_GET && strcmp(p, "/api/v1/yield") == 0) {
+        h_yield_get(c);
+        return;
+    }
     if (c->method == M_GET && strcmp(p, "/api/v1/content-update") == 0) {
         h_content_update_get(c);
         return;
@@ -7130,6 +7394,7 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/market") == 0 ||
         strcmp(p, "/api/v1/market/refresh") == 0 ||
         strcmp(p, "/api/v1/market/spec") == 0 ||
+        strcmp(p, "/api/v1/yield") == 0 ||
         strcmp(p, "/api/v1/content-update") == 0 ||
         strcmp(p, "/api/v1/content-update/check") == 0 ||
         strcmp(p, "/api/v1/content-update/apply") == 0 ||
