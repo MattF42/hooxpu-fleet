@@ -4285,6 +4285,18 @@ static int state_load(void)
             fprintf(stderr, "[FLEET] state-file: ignoring non-string "
                     "bench_prefs.public_db_url\n");
         }
+        v = yyjson_obj_get(bp, "power_usd_kwh");
+        if (v && yyjson_is_num(v)) {
+            double kwh = yyjson_get_num(v);
+            if (kwh >= 0.0 && kwh <= 1e6)
+                H.bench_prefs.power_usd_kwh = kwh;
+            else
+                fprintf(stderr, "[FLEET] state-file: ignoring invalid "
+                        "bench_prefs.power_usd_kwh\n");
+        } else if (v) {
+            fprintf(stderr, "[FLEET] state-file: ignoring non-number "
+                    "bench_prefs.power_usd_kwh\n");
+        }
     }
 
     /* market snapshot cache (MS3, optional) */
@@ -4538,7 +4550,9 @@ static bool state_save(void)
                                        H.bench_prefs.use_public_fallback) ||
               !yyjson_mut_obj_add_strn(doc, bp, "public_db_url",
                                        H.bench_prefs.public_db_url,
-                                       strlen(H.bench_prefs.public_db_url));
+                                       strlen(H.bench_prefs.public_db_url)) ||
+              !yyjson_mut_obj_add_real(doc, bp, "power_usd_kwh",
+                                       H.bench_prefs.power_usd_kwh);
     }
 
     /* market snapshot cache + spec overrides (MS3) */
@@ -5053,6 +5067,8 @@ static void bench_prefs_add_json(yyjson_mut_doc *doc, yyjson_mut_val *obj)
     yyjson_mut_obj_add_strn(doc, obj, "public_db_url",
                             H.bench_prefs.public_db_url,
                             strlen(H.bench_prefs.public_db_url));
+    yyjson_mut_obj_add_real(doc, obj, "power_usd_kwh",
+                            H.bench_prefs.power_usd_kwh);
 }
 
 /* GET /api/v1/benchmarks — private registry + sharing prefs (web auth). */
@@ -5413,6 +5429,21 @@ static void h_benchmark_prefs(conn_t *c, const char *body, size_t blen)
                                  sizeof np.public_db_url, "%s", url);
                         any = true;
                     }
+                }
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "power_usd_kwh"))) {
+            if (!yyjson_is_num(v)) {
+                rc = 400;
+                err = "bad_power_price";
+            } else {
+                double kwh = yyjson_get_num(v);
+                if (!(kwh >= 0.0 && kwh <= 1e6)) {
+                    rc = 400;
+                    err = "bad_power_price";
+                } else {
+                    np.power_usd_kwh = kwh;
+                    any = true;
                 }
             }
         }
@@ -5930,6 +5961,7 @@ static void h_yield_get(conn_t *c)
     yin.use_public_fallback = H.bench_prefs.use_public_fallback;
     yin.rigs = rigs;
     yin.rig_count = nrigs;
+    yin.power_usd_kwh = H.bench_prefs.power_usd_kwh;
 
     fleet_yield_result_t yres;
     memset(&yres, 0, sizeof yres);
@@ -5969,6 +6001,8 @@ static void h_yield_get(conn_t *c)
     yyjson_mut_obj_add_real(doc, root, "delta_usd_day",
                             yres.delta_usd_day);
     yyjson_mut_obj_add_real(doc, root, "delta_pct", yres.delta_pct);
+    yyjson_mut_obj_add_real(doc, root, "power_usd_kwh",
+                            H.bench_prefs.power_usd_kwh);
 
     yyjson_mut_val *rigs_json = yyjson_mut_obj_add_arr(doc, root, "rigs");
     if (!rigs_json) oom = true;
@@ -6045,6 +6079,10 @@ static void h_yield_get(conn_t *c)
                                         opt->coins_day);
                 yyjson_mut_obj_add_real(doc, oobj, "gp_usd_day",
                                         opt->gp_usd_day);
+                yyjson_mut_obj_add_real(doc, oobj, "power_usd_day",
+                                        opt->power_usd_day);
+                yyjson_mut_obj_add_real(doc, oobj, "np_usd_day",
+                                        opt->np_usd_day);
                 yyjson_mut_obj_add_strcpy(doc, oobj, "market_status",
                                           opt->market_status);
             }
@@ -8221,6 +8259,7 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
     H.admin_idle_ms = ADMIN_IDLE_TTL_MS;
     H.bench_prefs.share_public = false;
     H.bench_prefs.use_public_fallback = false;
+    H.bench_prefs.power_usd_kwh = 0.0;
     snprintf(H.bench_prefs.public_db_url, sizeof H.bench_prefs.public_db_url,
              "%s", FLEET_DEFAULT_PUBLIC_BENCH_URL);
 

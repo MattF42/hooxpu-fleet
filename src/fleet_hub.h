@@ -94,6 +94,7 @@ typedef struct {
     bool share_public;
     bool use_public_fallback;
     char public_db_url[256];
+    double power_usd_kwh; /* electricity price for NP/day net profit */
 } fleet_bench_prefs_t;
 
 typedef struct {

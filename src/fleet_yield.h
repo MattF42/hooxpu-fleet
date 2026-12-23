@@ -11,6 +11,8 @@
  *   rate_hs     = resolved benchmark / live hashrate for c.algo
  *   coins_day   = (rate_hs / effective_nethash) * emission_24h
  *   gp_usd_day  = coins_day * effective_price
+ *   power_usd_day = (power_w / 1000) * 24 * power_usd_kwh
+ *   np_usd_day  = gp_usd_day - power_usd_day
  * All calculations are guarded against zero divisors, NaN and Inf.
  */
 
@@ -86,6 +88,7 @@ typedef struct {
     bool use_public_fallback;
     const fleet_yield_rig_in_t *rigs;
     size_t rig_count;
+    double power_usd_kwh; /* electricity price (USD/kWh), 0 disables cost */
 } fleet_yield_input_t;
 
 typedef struct {
@@ -95,8 +98,10 @@ typedef struct {
     double rate_hs;
     char   rate_source[16]; /* "local" | "live" | "public" | "unbenchmarked" */
     double power_w;
+    double power_usd_day;
     double coins_day;
     double gp_usd_day;
+    double np_usd_day;
     char   market_status[16]; /* "live" | "spec" | "stale" | "unlisted" |
                                  "no_price" */
 } fleet_yield_option_t;

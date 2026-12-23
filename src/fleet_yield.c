@@ -231,7 +231,7 @@ static const char *resolve_rate(const fleet_yield_input_t *in,
 
 static void fill_option(const fleet_yield_coin_in_t *coin,
                         double rate_hs, double power_w, const char *source,
-                        fleet_yield_option_t *o)
+                        double power_usd_kwh, fleet_yield_option_t *o)
 {
     memset(o, 0, sizeof *o);
     copy_str(o->coin_id, sizeof o->coin_id, coin->coin_id);
@@ -278,8 +278,16 @@ static void fill_option(const fleet_yield_coin_in_t *coin,
         gp = coins_day * price;
         if (!(gp >= 0.0 && gp <= YIELD_MAX_VAL)) gp = 0.0;
     }
+    double cost = 0.0;
+    double price_kwh = finite_nonneg(power_usd_kwh);
+    if (price_kwh > 0.0 && o->power_w > 0.0) {
+        cost = (o->power_w / 1000.0) * 24.0 * price_kwh;
+        if (!(cost >= 0.0 && cost <= YIELD_MAX_VAL)) cost = 0.0;
+    }
     o->coins_day = coins_day;
     o->gp_usd_day = gp;
+    o->power_usd_day = cost;
+    o->np_usd_day = finite_signed(gp - cost);
 }
 
 static int option_cmp(const void *a, const void *b)
@@ -328,7 +336,8 @@ static int compute_device(const fleet_yield_input_t *in,
         double rate = 0.0, power = 0.0;
         const char *src = resolve_rate(in, c, rig, dev, dev_model,
                                        &rate, &power);
-        fill_option(c, rate, power, src, &out->options[n++]);
+        fill_option(c, rate, power, src, in->power_usd_kwh,
+                    &out->options[n++]);
     }
     out->option_count = n;
     if (n > 1) qsort(out->options, n, sizeof *out->options, option_cmp);
