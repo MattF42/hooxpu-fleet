@@ -42,6 +42,40 @@
 #define FLEET_DEFAULT_PUBLIC_BENCH_URL \
     "https://htn-dl.foztor.net/fleet/benchmarks.json"
 
+/* ---- Live market / nethash feed + spec-mining overrides (MS3) ----------- */
+#define FLEET_DEFAULT_MARKET_URL \
+    "https://htn-dl.foztor.net/fleet/market.json"
+#define FLEET_MARKET_MAX_COINS 64u
+#define FLEET_MARKET_COIN_ID_LEN 64u
+#define FLEET_MARKET_FIRST_MS  2000u    /* first auto fetch after startup    */
+#define FLEET_MARKET_INTERVAL_MS 300000u /* refresh every 5 minutes          */
+#define FLEET_MARKET_MAX_BYTES (256u * 1024u)
+
+/* One coin's market snapshot (+ effective spec overrides are reported by the
+ * API). Values are either live from market.json or retained last-known-good
+ * with stale=true. */
+typedef struct {
+    char     coin_id[FLEET_MARKET_COIN_ID_LEN];
+    double   nethash_hs;
+    double   difficulty;
+    double   block_time_s;
+    double   block_reward;
+    double   emission_24h;
+    double   price_usd;
+    bool     listed;
+    uint64_t fetched_at; /* epoch seconds of the successful fetch */
+    bool     stale;
+} coin_market_t;
+
+/* User spec-mining overrides (persisted in state_file under
+ * "spec_overrides"). Zero/0.0 means "no override". */
+typedef struct {
+    char   coin_id[FLEET_MARKET_COIN_ID_LEN];
+    bool   spec_enabled;
+    double spec_price_usd;
+    double nethash_override_hs;
+} fleet_spec_override_t;
+
 /* One benchmark result, keyed by (node_id_hex, device_key, algo). */
 typedef struct {
     char     node_id_hex[FLEET_BENCH_NODE_HEX_LEN];
@@ -102,6 +136,9 @@ typedef struct {
     char     update_ca_file[256];/* optional extra CA bundle (private CAs) */
     bool     builtin_ui;         /* --builtin-ui: ignore saved override */
     bool     no_update_check;    /* --no-update-check: no outbound fetch */
+    /* MS3 native market/nethash feed */
+    char     market_url[512];    /* market.json URL (default above) */
+    bool     no_market_check;    /* --no-market-check: no market fetch */
     bool standalone; /* process capability, never inferred from LAN priority */
     uint8_t local_id[FLEET_NODE_ID_LEN]; /* embedded worker */
 } fleet_hub_cfg_t;

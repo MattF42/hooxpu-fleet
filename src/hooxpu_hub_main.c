@@ -64,6 +64,9 @@ static void usage(FILE *f)
         "                          public key\n"
         "  --update-ca-file <pem>  extra CA bundle for HTTPS update fetches\n"
         "  --no-update-check       disable all outbound content-update checks\n"
+        "  --market-url <url>      market/nethash feed URL (default:\n"
+        "                          " FLEET_DEFAULT_MARKET_URL ")\n"
+        "  --no-market-check       disable market/nethash feed fetching\n"
         "  --version               print version and exit\n"
         "  --help                  this text\n");
 }
@@ -116,6 +119,8 @@ int main(int argc, char **argv)
     const char *update_ca_file = NULL;
     bool builtin_ui = false;
     bool no_update_check = false;
+    const char *market_url = NULL;
+    bool no_market_check = false;
 
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -225,6 +230,12 @@ int main(int argc, char **argv)
             ++i;
         } else if (!strcmp(a, "--no-update-check")) {
             no_update_check = true;
+        } else if (!strcmp(a, "--market-url")) {
+            if (!next) { usage(stderr); return 2; }
+            market_url = next;
+            ++i;
+        } else if (!strcmp(a, "--no-market-check")) {
+            no_market_check = true;
         } else {
             fprintf(stderr, "[FLEET] unknown option: %s\n", a);
             usage(stderr);
@@ -406,6 +417,16 @@ int main(int argc, char **argv)
         printf("[FLEET] builtin-ui: ignoring saved content override\n");
     cfg.builtin_ui = builtin_ui;
     cfg.no_update_check = no_update_check;
+    cfg.no_market_check = no_market_check;
+    if (market_url && *market_url) {
+        if (strlen(market_url) >= sizeof cfg.market_url ||
+            (strncmp(market_url, "http://", 7) != 0 &&
+             strncmp(market_url, "https://", 8) != 0)) {
+            fprintf(stderr, "[FLEET] invalid --market-url\n");
+            return 2;
+        }
+        snprintf(cfg.market_url, sizeof cfg.market_url, "%s", market_url);
+    }
     if (update_url && *update_url) {
         if (strlen(update_url) >= sizeof cfg.update_url) {
             fprintf(stderr, "[FLEET] --update-url too long\n");

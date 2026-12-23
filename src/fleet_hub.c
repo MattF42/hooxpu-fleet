@@ -482,6 +482,21 @@ typedef struct {
     uint32_t bench_count;
     fleet_bench_prefs_t bench_prefs;
 
+    /* MS3 market/nethash cache + spec overrides (state_file) */
+    coin_market_t market[FLEET_MARKET_MAX_COINS];
+    uint32_t market_count;
+    fleet_spec_override_t spec_overrides[FLEET_MARKET_MAX_COINS];
+    uint32_t spec_count;
+    uint64_t market_last_fetched;   /* epoch seconds, last success */
+    uint64_t market_updated_at;     /* feed updated_at epoch seconds */
+    uint64_t market_last_ok_ms;     /* monotonic, last success */
+    uint64_t market_last_attempt_ms;/* monotonic, last attempt */
+    uint64_t next_market_check_ms;  /* monotonic, 0 = disabled */
+    bool market_ever_ok;
+    bool market_attempt_ok;
+    bool market_attempted;
+    char market_error[192];
+
     /* SSE tick aggregates (rebuilt every 2 s) */
     uint64_t agg_hs;
     double   agg_w;
@@ -3258,6 +3273,341 @@ static void bench_add_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
     yyjson_mut_obj_add_strn(doc, o, "source", e->source, strlen(e->source));
 }
 
+/* ------------------------------------------- market/nethash feed (MS3) */
+
+static bool market_active_at(size_t i, const char **id, const char **display,
+                             const char **algo, bool *gpu, bool *cpu)
+{
+    if (H.coins_override.active) {
+        if (i >= H.coins_override.coin_count) return false;
+        const hub_coin_t *c = &H.coins_override.coins[i];
+        if (id) *id = c->id;
+        if (display) *display = c->display[0] ? c->display : c->id;
+        if (algo) *algo = c->algo;
+        if (gpu) *gpu = c->gpu;
+        if (cpu) *cpu = c->cpu;
+        return true;
+    }
+    if (i >= FLEET_COIN_COUNT) return false;
+    const fleet_coin_t *c = &fleet_coin_table[i];
+    if (id) *id = c->id;
+    if (display) *display = c->display;
+    if (algo) *algo = c->algo;
+    if (gpu) *gpu = c->gpu;
+    if (cpu) *cpu = c->cpu;
+    return true;
+}
+
+static bool market_active_exists(const char *id)
+{
+    if (!id) return false;
+    for (size_t i = 0;; ++i) {
+        const char *cid = NULL;
+        if (!market_active_at(i, &cid, NULL, NULL, NULL, NULL)) break;
+        if (strcmp(cid, id) == 0) return true;
+    }
+    return false;
+}
+
+static coin_market_t *market_find(const char *id)
+{
+    if (!id) return NULL;
+    for (uint32_t i = 0; i < H.market_count; ++i)
+        if (strcmp(H.market[i].coin_id, id) == 0) return &H.market[i];
+    return NULL;
+}
+
+static coin_market_t *market_find_or_add(const char *id)
+{
+    coin_market_t *e = market_find(id);
+    if (e) return e;
+    if (H.market_count >= FLEET_MARKET_MAX_COINS) return NULL;
+    e = &H.market[H.market_count++];
+    memset(e, 0, sizeof *e);
+    snprintf(e->coin_id, sizeof e->coin_id, "%s", id);
+    return e;
+}
+
+/* Creates missing entries for the active coin table using the static
+ * fallback metadata in fleet_coins.h (block time/reward) so the market API
+ * and calculator work before the first live fetch. */
+static void market_sync_active(void)
+{
+    for (size_t i = 0;; ++i) {
+        const char *id = NULL;
+        if (!market_active_at(i, &id, NULL, NULL, NULL, NULL)) break;
+        if (market_find(id)) continue;
+        coin_market_t *e = market_find_or_add(id);
+        if (!e) continue;
+        const fleet_coin_t *fc = fleet_coin_find(id);
+        e->block_time_s = fc ? fc->block_time_s : 0.0;
+        e->block_reward = fc ? fc->block_reward : 0.0;
+        if (e->block_time_s > 0.0)
+            e->emission_24h = (86400.0 / e->block_time_s) * e->block_reward;
+        e->listed = false;
+        e->stale = true;
+    }
+}
+
+static fleet_spec_override_t *spec_find(const char *id, bool create)
+{
+    if (!id) return NULL;
+    for (uint32_t i = 0; i < H.spec_count; ++i)
+        if (strcmp(H.spec_overrides[i].coin_id, id) == 0)
+            return &H.spec_overrides[i];
+    if (!create || H.spec_count >= FLEET_MARKET_MAX_COINS) return NULL;
+    fleet_spec_override_t *s = &H.spec_overrides[H.spec_count++];
+    memset(s, 0, sizeof *s);
+    snprintf(s->coin_id, sizeof s->coin_id, "%s", id);
+    return s;
+}
+
+static bool spec_default_enabled(const char *id)
+{
+    const fleet_coin_t *fc = fleet_coin_find(id);
+    return fc ? fc->default_spec_mode : false;
+}
+
+static uint64_t market_interval_ms(void)
+{
+    const char *e = getenv("FLEET_MARKET_INTERVAL_MS");
+    if (e && *e) {
+        unsigned long long v = strtoull(e, NULL, 10);
+        if (v >= 1000ull && v <= 86400000ull) return v;
+    }
+    return FLEET_MARKET_INTERVAL_MS;
+}
+
+static uint64_t market_stale_ms(void)
+{
+    const char *e = getenv("FLEET_MARKET_STALE_MS");
+    if (e && *e) {
+        unsigned long long v = strtoull(e, NULL, 10);
+        if (v >= 1000ull && v <= 86400000ull) return v;
+    }
+    uint64_t v = market_interval_ms() * 3ull;
+    return v < 60000ull ? 60000ull : v;
+}
+
+/* Accepts JSON numbers only (NaN/±inf/negative rejected via range checks). */
+static bool market_num(yyjson_val *v, double lo, double hi, double *out)
+{
+    if (!v || !yyjson_is_num(v)) return false;
+    double d = yyjson_get_num(v);
+    if (!(d >= lo && d <= hi)) return false;
+    *out = d;
+    return true;
+}
+
+/* Parses one coin entry from market.json or a saved state market object. */
+static bool market_parse_coin(const char *id, yyjson_val *o,
+                              uint64_t def_fetched_at, bool stale,
+                              coin_market_t *out, char *err, size_t errcap)
+{
+    if (!o || !yyjson_is_obj(o)) {
+        if (err && errcap) snprintf(err, errcap, "coin %s not an object", id);
+        return false;
+    }
+    memset(out, 0, sizeof *out);
+    snprintf(out->coin_id, sizeof out->coin_id, "%s", id);
+    yyjson_val *v;
+    if (!(v = yyjson_obj_get(o, "nethash_hs")) ||
+        !market_num(v, 0.0, 1e30, &out->nethash_hs)) {
+        if (err && errcap) snprintf(err, errcap, "coin %s bad nethash_hs", id);
+        return false;
+    }
+    out->difficulty = 0.0;
+    if ((v = yyjson_obj_get(o, "difficulty")) && !yyjson_is_null(v) &&
+        !market_num(v, 0.0, 1e30, &out->difficulty)) {
+        if (err && errcap) snprintf(err, errcap, "coin %s bad difficulty", id);
+        return false;
+    }
+    if (!(v = yyjson_obj_get(o, "block_time_s")) ||
+        !market_num(v, 1e-6, 3.2e9, &out->block_time_s) ||
+        out->block_time_s <= 0.0) {
+        if (err && errcap) snprintf(err, errcap, "coin %s bad block_time_s", id);
+        return false;
+    }
+    if (!(v = yyjson_obj_get(o, "block_reward")) ||
+        !market_num(v, 0.0, 1e15, &out->block_reward)) {
+        if (err && errcap) snprintf(err, errcap, "coin %s bad block_reward", id);
+        return false;
+    }
+    out->emission_24h = (86400.0 / out->block_time_s) * out->block_reward;
+    if ((v = yyjson_obj_get(o, "emission_24h")) && !yyjson_is_null(v)) {
+        double em = 0.0;
+        if (!market_num(v, 0.0, 1e24, &em)) {
+            if (err && errcap) snprintf(err, errcap, "coin %s bad emission_24h", id);
+            return false;
+        }
+        if (em > 0.0) out->emission_24h = em;
+    }
+    bool have_price = false;
+    out->price_usd = 0.0;
+    if ((v = yyjson_obj_get(o, "price_usd")) && !yyjson_is_null(v)) {
+        if (!market_num(v, 0.0, 1e12, &out->price_usd)) {
+            if (err && errcap) snprintf(err, errcap, "coin %s bad price_usd", id);
+            return false;
+        }
+        have_price = true;
+    }
+    if ((v = yyjson_obj_get(o, "listed")) && !yyjson_is_null(v)) {
+        if (!yyjson_is_bool(v)) {
+            if (err && errcap) snprintf(err, errcap, "coin %s bad listed", id);
+            return false;
+        }
+        out->listed = yyjson_get_bool(v);
+    } else {
+        out->listed = have_price && out->price_usd > 0.0;
+    }
+    out->fetched_at = def_fetched_at;
+    if ((v = yyjson_obj_get(o, "fetched_at")) && yyjson_is_uint(v))
+        out->fetched_at = yyjson_get_uint(v);
+    out->stale = stale;
+    return true;
+}
+
+/* Applies a market.json feed document atomically. Returns false (leaving the
+ * previous values untouched) when the document has no valid known coins. */
+static bool market_apply_feed(const char *json, size_t len,
+                              char *err, size_t errcap)
+{
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) {
+        if (err && errcap) snprintf(err, errcap, "invalid JSON");
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *coins = yyjson_is_obj(root) ? yyjson_obj_get(root, "coins") : NULL;
+    if (!yyjson_is_obj(root) || !coins || !yyjson_is_obj(coins)) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "missing coins object");
+        return false;
+    }
+    yyjson_val *vv = yyjson_obj_get(root, "v");
+    if (vv && (!yyjson_is_uint(vv) || yyjson_get_uint(vv) != 1)) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "unsupported feed version");
+        return false;
+    }
+    uint64_t now_s = (uint64_t)time(NULL);
+    uint64_t updated_at = now_s;
+    yyjson_val *uv = yyjson_obj_get(root, "updated_at");
+    if (uv && yyjson_is_uint(uv)) updated_at = yyjson_get_uint(uv);
+
+    market_sync_active();
+    coin_market_t parsed[FLEET_MARKET_MAX_COINS];
+    size_t nparsed = 0;
+    size_t idx, max;
+    yyjson_val *k, *v;
+    yyjson_obj_foreach(coins, idx, max, k, v) {
+        if (!yyjson_is_str(k)) continue;
+        char id[FLEET_NAME_MAX];
+        size_t kl = yyjson_get_len(k);
+        if (kl == 0 || kl >= sizeof id) continue;
+        memcpy(id, yyjson_get_str(k), kl);
+        id[kl] = '\0';
+        if (!market_active_exists(id)) continue;
+        if (nparsed >= FLEET_MARKET_MAX_COINS) continue;
+        char cerr[128] = "";
+        if (!market_parse_coin(id, v, now_s, false, &parsed[nparsed],
+                               cerr, sizeof cerr)) {
+            fprintf(stderr, "[FLEET] market feed ignoring %s\n", cerr);
+            continue;
+        }
+        nparsed++;
+    }
+    if (nparsed == 0) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "no valid coin entries");
+        return false;
+    }
+    /* Mark every active coin stale, then apply the fresh rows. */
+    for (uint32_t i = 0; i < H.market_count; ++i)
+        if (market_active_exists(H.market[i].coin_id))
+            H.market[i].stale = true;
+    for (size_t i = 0; i < nparsed; ++i) {
+        coin_market_t *e = market_find_or_add(parsed[i].coin_id);
+        if (e) *e = parsed[i];
+    }
+    H.market_updated_at = updated_at;
+    H.market_last_fetched = now_s;
+    yyjson_doc_free(doc);
+    return true;
+}
+
+static void market_mark_failure(const char *errmsg)
+{
+    H.market_attempted = true;
+    H.market_attempt_ok = false;
+    H.market_last_attempt_ms = H.now_ms;
+    snprintf(H.market_error, sizeof H.market_error, "%s",
+             errmsg && errmsg[0] ? errmsg : "market fetch failed");
+    for (uint32_t i = 0; i < H.market_count; ++i)
+        if (market_active_exists(H.market[i].coin_id))
+            H.market[i].stale = true;
+}
+
+static int market_fetch_now(char *err, size_t errcap)
+{
+    if (H.cfg.no_market_check) {
+        if (err && errcap) snprintf(err, errcap, "market_check_disabled");
+        return -1;
+    }
+    const char *url = H.cfg.market_url[0] ? H.cfg.market_url
+                                          : FLEET_DEFAULT_MARKET_URL;
+    unsigned char *buf = NULL;
+    size_t len = 0;
+    int status = 0;
+    char lerr[160] = "";
+    int rc = content_http_get(url, H.cfg.update_ca_file, &buf, &len,
+                              FLEET_MARKET_MAX_BYTES, &status,
+                              lerr, sizeof lerr);
+    if (rc != 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "%s", lerr[0] ? lerr : "fetch failed");
+        market_mark_failure(err ? err : lerr);
+        return -1;
+    }
+    if (status != 200) {
+        if (err && errcap) snprintf(err, errcap, "HTTP %d", status);
+        free(buf);
+        market_mark_failure(err ? err : "HTTP error");
+        return -1;
+    }
+    char ferr[160] = "";
+    bool ok = market_apply_feed((const char *)buf, len, ferr, sizeof ferr);
+    free(buf);
+    if (!ok) {
+        if (err && errcap)
+            snprintf(err, errcap, "%s", ferr[0] ? ferr : "invalid market feed");
+        market_mark_failure(err ? err : ferr);
+        return -1;
+    }
+    H.market_attempted = true;
+    H.market_attempt_ok = true;
+    H.market_last_attempt_ms = H.now_ms;
+    H.market_last_ok_ms = H.now_ms;
+    H.market_ever_ok = true;
+    H.market_error[0] = '\0';
+    H.state_dirty = true;
+    state_save();
+    return 0;
+}
+
+static const char *market_status_str(void)
+{
+    if (H.cfg.no_market_check) return "disabled";
+    if (!H.market_attempted)
+        return H.market_ever_ok ? "stale" : "idle";
+    if (!H.market_attempt_ok)
+        return H.market_ever_ok ? "stale" : "error";
+    if (H.market_last_ok_ms &&
+        H.now_ms > H.market_last_ok_ms + market_stale_ms())
+        return "stale";
+    return "ok";
+}
+
 /* --------------------------------------------------- persistent state */
 
 static bool state_parse_sheet(yyjson_val *o, flight_sheet_t *s)
@@ -3526,6 +3876,98 @@ static int state_load(void)
         }
     }
 
+    /* market snapshot cache (MS3, optional) */
+    yyjson_val *mkt = yyjson_obj_get(root, "market");
+    if (mkt && yyjson_is_obj(mkt)) {
+        uint64_t mupd = 0, mfetch = 0;
+        yyjson_val *mv = yyjson_obj_get(mkt, "updated_at");
+        if (mv && yyjson_is_uint(mv)) mupd = yyjson_get_uint(mv);
+        mv = yyjson_obj_get(mkt, "fetched_at");
+        if (mv && yyjson_is_uint(mv)) mfetch = yyjson_get_uint(mv);
+        yyjson_val *mc = yyjson_obj_get(mkt, "coins");
+        size_t restored = 0;
+        if (mc && yyjson_is_obj(mc)) {
+            size_t idx, max;
+            yyjson_val *k, *v;
+            yyjson_obj_foreach(mc, idx, max, k, v) {
+                if (!yyjson_is_str(k)) continue;
+                char id[FLEET_NAME_MAX];
+                size_t kl = yyjson_get_len(k);
+                if (kl == 0 || kl >= sizeof id) continue;
+                memcpy(id, yyjson_get_str(k), kl);
+                id[kl] = '\0';
+                if (!market_active_exists(id)) continue;
+                coin_market_t parsed;
+                char cerr[128] = "";
+                if (!market_parse_coin(id, v, mfetch, true, &parsed,
+                                       cerr, sizeof cerr)) {
+                    fprintf(stderr, "[FLEET] state-file: skipping market "
+                            "entry (%s)\n", cerr);
+                    continue;
+                }
+                coin_market_t *e = market_find_or_add(id);
+                if (e) {
+                    *e = parsed;
+                    restored++;
+                }
+            }
+        }
+        if (restored) {
+            H.market_updated_at = mupd;
+            H.market_last_fetched = mfetch;
+            H.market_ever_ok = true;
+            H.market_attempted = false;
+            H.market_attempt_ok = false;
+        }
+    }
+
+    /* spec-mining overrides (MS3, optional) */
+    yyjson_val *so = yyjson_obj_get(root, "spec_overrides");
+    if (so && yyjson_is_obj(so)) {
+        size_t idx, max;
+        yyjson_val *k, *v;
+        yyjson_obj_foreach(so, idx, max, k, v) {
+            if (!yyjson_is_str(k)) continue;
+            char id[FLEET_NAME_MAX];
+            size_t kl = yyjson_get_len(k);
+            if (kl == 0 || kl >= sizeof id) continue;
+            memcpy(id, yyjson_get_str(k), kl);
+            id[kl] = '\0';
+            if (!market_active_exists(id)) continue;
+            if (!yyjson_is_obj(v)) {
+                fprintf(stderr, "[FLEET] state-file: skipping malformed "
+                        "spec override for %s\n", id);
+                continue;
+            }
+            fleet_spec_override_t tmp;
+            memset(&tmp, 0, sizeof tmp);
+            snprintf(tmp.coin_id, sizeof tmp.coin_id, "%s", id);
+            tmp.spec_enabled = spec_default_enabled(id);
+            yyjson_val *f;
+            bool ok = true;
+            if ((f = yyjson_obj_get(v, "spec_enabled"))) {
+                if (!yyjson_is_bool(f)) ok = false;
+                else tmp.spec_enabled = yyjson_get_bool(f);
+            }
+            if (ok && (f = yyjson_obj_get(v, "spec_price_usd")) &&
+                !yyjson_is_null(f)) {
+                if (!market_num(f, 0.0, 1e12, &tmp.spec_price_usd)) ok = false;
+            }
+            if (ok && (f = yyjson_obj_get(v, "nethash_override_hs")) &&
+                !yyjson_is_null(f)) {
+                if (!market_num(f, 0.0, 1e30, &tmp.nethash_override_hs))
+                    ok = false;
+            }
+            if (!ok) {
+                fprintf(stderr, "[FLEET] state-file: skipping malformed "
+                        "spec override for %s\n", id);
+                continue;
+            }
+            fleet_spec_override_t *dst = spec_find(id, true);
+            if (dst) *dst = tmp;
+        }
+    }
+
     /* admin password hash (never load or persist plaintext passwords) */
     yyjson_val *adm = yyjson_obj_get(root, "admin");
     if (adm && yyjson_is_obj(adm)) {
@@ -3686,6 +4128,62 @@ static bool state_save(void)
               !yyjson_mut_obj_add_strn(doc, bp, "public_db_url",
                                        H.bench_prefs.public_db_url,
                                        strlen(H.bench_prefs.public_db_url));
+    }
+
+    /* market snapshot cache + spec overrides (MS3) */
+    if (!oom) {
+        yyjson_mut_val *mk = yyjson_mut_obj_add_obj(doc, root, "market");
+        if (!mk) oom = 1;
+        else {
+            yyjson_mut_obj_add_uint(doc, mk, "updated_at",
+                                    H.market_updated_at);
+            yyjson_mut_obj_add_uint(doc, mk, "fetched_at",
+                                    H.market_last_fetched);
+            yyjson_mut_val *mc = yyjson_mut_obj_add_obj(doc, mk, "coins");
+            if (!mc) oom = 1;
+            for (uint32_t i = 0; i < H.market_count && !oom; ++i) {
+                const coin_market_t *e = &H.market[i];
+                if (e->fetched_at == 0) continue;
+                yyjson_mut_val *o = yyjson_mut_obj_add_obj(doc, mc,
+                                                           e->coin_id);
+                if (!o) { oom = 1; break; }
+                if (!yyjson_mut_obj_add_real(doc, o, "nethash_hs",
+                                             e->nethash_hs) ||
+                    !yyjson_mut_obj_add_real(doc, o, "difficulty",
+                                             e->difficulty) ||
+                    !yyjson_mut_obj_add_real(doc, o, "block_time_s",
+                                             e->block_time_s) ||
+                    !yyjson_mut_obj_add_real(doc, o, "block_reward",
+                                             e->block_reward) ||
+                    !yyjson_mut_obj_add_real(doc, o, "emission_24h",
+                                             e->emission_24h) ||
+                    !yyjson_mut_obj_add_real(doc, o, "price_usd",
+                                             e->price_usd) ||
+                    !yyjson_mut_obj_add_bool(doc, o, "listed", e->listed) ||
+                    !yyjson_mut_obj_add_uint(doc, o, "fetched_at",
+                                             e->fetched_at)) {
+                    oom = 1;
+                }
+            }
+        }
+    }
+    if (!oom) {
+        yyjson_mut_val *so = yyjson_mut_obj_add_obj(doc, root,
+                                                    "spec_overrides");
+        if (!so) oom = 1;
+        for (uint32_t i = 0; i < H.spec_count && !oom; ++i) {
+            const fleet_spec_override_t *s = &H.spec_overrides[i];
+            yyjson_mut_val *o = yyjson_mut_obj_add_obj(doc, so, s->coin_id);
+            if (!o) { oom = 1; break; }
+            if (!yyjson_mut_obj_add_bool(doc, o, "spec_enabled",
+                                         s->spec_enabled) ||
+                !yyjson_mut_obj_add_real(doc, o, "spec_price_usd",
+                                         s->spec_price_usd) ||
+                !yyjson_mut_obj_add_real(doc, o, "nethash_override_hs",
+                                         s->nethash_override_hs)) {
+                oom = 1;
+            }
+        }
     }
 
     if (!oom && H.admin_ready) {
@@ -4717,6 +5215,281 @@ static void h_rig_benchmark(conn_t *c, const char *body, size_t blen)
                       plan.include_gpu ? "true" : "false",
                       plan.include_cpu ? "true" : "false");
     respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
+/* ------------------------------------------- market feed handlers (MS3) */
+
+static void market_emit_json(yyjson_mut_doc *doc, yyjson_mut_val *root)
+{
+    market_sync_active();
+    yyjson_mut_val *arr = yyjson_mut_obj_add_arr(doc, root, "coins");
+    if (!arr) return;
+    uint64_t now_s = (uint64_t)time(NULL);
+    uint64_t stale_s = market_stale_ms() / 1000ull;
+    for (size_t i = 0;; ++i) {
+        const char *id = NULL, *display = NULL, *algo = NULL;
+        bool gpu = false, cpu = false;
+        if (!market_active_at(i, &id, &display, &algo, &gpu, &cpu)) break;
+        const coin_market_t *e = market_find(id);
+        const fleet_coin_t *fc = fleet_coin_find(id);
+        double bt = e ? e->block_time_s : (fc ? fc->block_time_s : 0.0);
+        double br = e ? e->block_reward : (fc ? fc->block_reward : 0.0);
+        double em = e ? e->emission_24h
+                      : (bt > 0.0 ? (86400.0 / bt) * br : 0.0);
+        bool stale = true;
+        if (e && e->fetched_at > 0) {
+            stale = e->stale ||
+                (stale_s && now_s > e->fetched_at + stale_s);
+        }
+        const fleet_spec_override_t *so = spec_find(id, false);
+        bool spec_enabled = so ? so->spec_enabled : spec_default_enabled(id);
+        double spec_price = so ? so->spec_price_usd : 0.0;
+        double spec_hash = so ? so->nethash_override_hs : 0.0;
+
+        yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
+        if (!o) return;
+        yyjson_mut_obj_add_strn(doc, o, "id", id, strlen(id));
+        yyjson_mut_obj_add_strn(doc, o, "display", display, strlen(display));
+        yyjson_mut_obj_add_strn(doc, o, "algo", algo, strlen(algo));
+        yyjson_mut_obj_add_bool(doc, o, "gpu", gpu);
+        yyjson_mut_obj_add_bool(doc, o, "cpu", cpu);
+        yyjson_mut_obj_add_real(doc, o, "nethash_hs",
+                                e ? e->nethash_hs : 0.0);
+        yyjson_mut_obj_add_real(doc, o, "difficulty",
+                                e ? e->difficulty : 0.0);
+        yyjson_mut_obj_add_real(doc, o, "block_time_s", bt);
+        yyjson_mut_obj_add_real(doc, o, "block_reward", br);
+        yyjson_mut_obj_add_real(doc, o, "emission_24h", em);
+        yyjson_mut_obj_add_real(doc, o, "price_usd",
+                                e ? e->price_usd : 0.0);
+        bool listed = e ? e->listed : false;
+        yyjson_mut_obj_add_bool(doc, o, "listed", listed);
+        yyjson_mut_obj_add_bool(doc, o, "spec_eligible", !listed);
+        yyjson_mut_obj_add_uint(doc, o, "fetched_at",
+                                e ? e->fetched_at : 0);
+        yyjson_mut_obj_add_bool(doc, o, "stale", stale);
+        yyjson_mut_val *sp = yyjson_mut_obj_add_obj(doc, o, "spec");
+        if (!sp) return;
+        yyjson_mut_obj_add_bool(doc, sp, "enabled", spec_enabled);
+        yyjson_mut_obj_add_real(doc, sp, "price_usd", spec_price);
+        yyjson_mut_obj_add_real(doc, sp, "nethash_override_hs", spec_hash);
+    }
+    const char *status = market_status_str();
+    yyjson_mut_obj_add_uint(doc, root, "last_fetched_at",
+                            H.market_last_fetched);
+    yyjson_mut_obj_add_uint(doc, root, "updated_at", H.market_updated_at);
+    yyjson_mut_obj_add_strn(doc, root, "status", status, strlen(status));
+    yyjson_mut_obj_add_bool(doc, root, "stale",
+                            strcmp(status, "stale") == 0 ||
+                            strcmp(status, "error") == 0);
+    yyjson_mut_obj_add_strn(doc, root, "last_error", H.market_error,
+                            strlen(H.market_error));
+    const char *url = H.cfg.market_url[0] ? H.cfg.market_url
+                                          : FLEET_DEFAULT_MARKET_URL;
+    yyjson_mut_obj_add_strn(doc, root, "market_url", url, strlen(url));
+    yyjson_mut_obj_add_uint(doc, root, "refresh_interval_s",
+                            market_interval_ms() / 1000ull);
+}
+
+static void h_market_get(conn_t *c)
+{
+    if (H.cfg.read_only_proxy && c->have_xff) {
+        static const char err[] = "{\"error\":\"read_only_demo\"}";
+        respond(c, 403, CT_JSON, err, sizeof err - 1, NULL);
+        return;
+    }
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    market_emit_json(doc, root);
+    size_t len = 0;
+    char *s = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!s) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 200, CT_JSON, s, len, NULL);
+    free(s);
+}
+
+static void h_market_refresh(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (H.cfg.no_market_check) {
+        respond_err_token(c, 400, "market_check_disabled");
+        return;
+    }
+    char err[160] = "";
+    if (market_fetch_now(err, sizeof err) == 0) {
+        static const char ok[] = "{\"ok\":true,\"status\":\"ok\"}";
+        respond(c, 200, CT_JSON, ok, sizeof ok - 1, NULL);
+        return;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 502, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strn(doc, root, "error", "market_fetch_failed",
+                            strlen("market_fetch_failed"));
+    yyjson_mut_obj_add_strn(doc, root, "detail", err, strlen(err));
+    const char *st = market_status_str();
+    yyjson_mut_obj_add_strn(doc, root, "status", st, strlen(st));
+    size_t len = 0;
+    char *s = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!s) {
+        respond(c, 502, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 502, CT_JSON, s, len, NULL);
+    free(s);
+}
+
+static void h_market_spec(conn_t *c, const char *body, size_t blen)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    char id[FLEET_NAME_MAX] = "";
+    int rc = 0;
+    const char *err = "bad_request";
+    bool have_any = false;
+    fleet_spec_override_t np;
+    memset(&np, 0, sizeof np);
+    if (!root || !yyjson_is_obj(root)) {
+        rc = 400;
+    } else {
+        yyjson_val *v = yyjson_obj_get(root, "coin");
+        if (!v) v = yyjson_obj_get(root, "id");
+        if (!v || !yyjson_is_str(v) || yyjson_get_len(v) == 0 ||
+            yyjson_get_len(v) >= sizeof id) {
+            rc = 400;
+            err = "bad_coin";
+        } else {
+            memcpy(id, yyjson_get_str(v), yyjson_get_len(v));
+            id[yyjson_get_len(v)] = '\0';
+            if (!market_active_exists(id)) {
+                rc = 404;
+                err = "unknown_coin";
+            }
+        }
+        if (!rc) {
+            const fleet_spec_override_t *cur = spec_find(id, false);
+            if (cur) {
+                np = *cur;
+            } else {
+                snprintf(np.coin_id, sizeof np.coin_id, "%s", id);
+                np.spec_enabled = spec_default_enabled(id);
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "spec_enabled"))) {
+            if (!yyjson_is_bool(v)) rc = 400;
+            else {
+                np.spec_enabled = yyjson_get_bool(v);
+                have_any = true;
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "spec_price_usd"))) {
+            if (yyjson_is_null(v)) {
+                np.spec_price_usd = 0.0;
+                have_any = true;
+            } else if (!market_num(v, 0.0, 1e12, &np.spec_price_usd)) {
+                rc = 400;
+            } else {
+                have_any = true;
+            }
+        }
+        if (!rc && (v = yyjson_obj_get(root, "nethash_override_hs"))) {
+            if (yyjson_is_null(v)) {
+                np.nethash_override_hs = 0.0;
+                have_any = true;
+            } else if (!market_num(v, 0.0, 1e30,
+                                   &np.nethash_override_hs)) {
+                rc = 400;
+            } else {
+                have_any = true;
+            }
+        }
+        if (!rc && !have_any) rc = 400;
+    }
+    yyjson_doc_free(doc);
+    if (rc != 0) {
+        respond_err_token(c, rc, err);
+        return;
+    }
+    fleet_spec_override_t *dst = spec_find(id, true);
+    if (!dst) {
+        respond_err_token(c, 500, "store_full");
+        return;
+    }
+    *dst = np;
+    H.state_dirty = true;
+    state_save();
+
+    yyjson_mut_doc *out = yyjson_mut_doc_new(NULL);
+    if (!out) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *r = yyjson_mut_obj(out);
+    yyjson_mut_doc_set_root(out, r);
+    yyjson_mut_obj_add_bool(out, r, "ok", true);
+    yyjson_mut_obj_add_strn(out, r, "coin", id, strlen(id));
+    yyjson_mut_val *sp = yyjson_mut_obj_add_obj(out, r, "spec");
+    if (!sp) {
+        yyjson_mut_doc_free(out);
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_obj_add_bool(out, sp, "enabled", np.spec_enabled);
+    yyjson_mut_obj_add_real(out, sp, "price_usd", np.spec_price_usd);
+    yyjson_mut_obj_add_real(out, sp, "nethash_override_hs",
+                            np.nethash_override_hs);
+    size_t len = 0;
+    char *s = yyjson_mut_write(out, 0, &len);
+    yyjson_mut_doc_free(out);
+    if (!s) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 200, CT_JSON, s, len, NULL);
+    free(s);
 }
 
 /* --------------------------------------------------------- route handlers */
@@ -6234,6 +7007,8 @@ static void handle_request(conn_t *c)
          strcmp(p, "/api/v1/benchmarks") == 0 ||
          strcmp(p, "/api/v1/benchmarks/report") == 0 ||
          strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
+         strcmp(p, "/api/v1/market/refresh") == 0 ||
+         strcmp(p, "/api/v1/market/spec") == 0 ||
          strcmp(p, "/api/v1/login") == 0 ||
          strcmp(p, "/api/v1/admin/unlock") == 0 ||
          strcmp(p, "/api/v1/admin/lock") == 0 ||
@@ -6307,6 +7082,18 @@ static void handle_request(conn_t *c)
         h_benchmark_prefs(c, body, blen);
         return;
     }
+    if (c->method == M_GET && strcmp(p, "/api/v1/market") == 0) {
+        h_market_get(c);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/market/refresh") == 0) {
+        h_market_refresh(c);
+        return;
+    }
+    if (c->method == M_POST && strcmp(p, "/api/v1/market/spec") == 0) {
+        h_market_spec(c, body, blen);
+        return;
+    }
     if (c->method == M_GET && strcmp(p, "/api/v1/content-update") == 0) {
         h_content_update_get(c);
         return;
@@ -6340,6 +7127,9 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/benchmarks") == 0 ||
         strcmp(p, "/api/v1/benchmarks/report") == 0 ||
         strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
+        strcmp(p, "/api/v1/market") == 0 ||
+        strcmp(p, "/api/v1/market/refresh") == 0 ||
+        strcmp(p, "/api/v1/market/spec") == 0 ||
         strcmp(p, "/api/v1/content-update") == 0 ||
         strcmp(p, "/api/v1/content-update/check") == 0 ||
         strcmp(p, "/api/v1/content-update/apply") == 0 ||
@@ -6487,6 +7277,15 @@ static void tick(void)
                          (unsigned long long)hs, w, on, st, off,
                          on + st + off);
         if (l > 0) sse_broadcast(frame, (size_t)l);
+    }
+
+    /* periodic market/nethash refresh (MS3); throttled like content updates */
+    if (!H.cfg.no_market_check && H.next_market_check_ms &&
+        H.now_ms >= H.next_market_check_ms) {
+        H.next_market_check_ms = H.now_ms + market_interval_ms();
+        char merr[160] = "";
+        if (market_fetch_now(merr, sizeof merr) != 0)
+            fprintf(stderr, "[FLEET] market refresh failed: %s\n", merr);
     }
 
     /* periodic content-update phone-home (first check after 2 min so
@@ -6679,6 +7478,7 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
     (void)sha256_buf_hex(fleet_web_ui, sizeof fleet_web_ui,
                          H.builtin_ui_sha);
     content_load_override();
+    market_sync_active();
     if (H.cfg.content_dir[0])
         printf("[FLEET] content: v%s (sha256 %.12s...)\n",
                active_content_version(), active_content_sha());
@@ -6721,6 +7521,12 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
             snprintf(H.cfg.update_url, sizeof H.cfg.update_url, "%s",
                      FLEET_DEFAULT_UPDATE_URL);
         H.next_update_check_ms = mono_ms() + 120000ull;
+    }
+    if (!H.cfg.no_market_check) {
+        if (!H.cfg.market_url[0])
+            snprintf(H.cfg.market_url, sizeof H.cfg.market_url, "%s",
+                     FLEET_DEFAULT_MARKET_URL);
+        H.next_market_check_ms = mono_ms() + FLEET_MARKET_FIRST_MS;
     }
 
     /* TLS 1.3 context (Sprint 2); -2 = TLS setup failure, -1 = socket/bind */

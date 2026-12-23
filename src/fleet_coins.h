@@ -39,21 +39,24 @@ typedef struct {
     bool cpu;
     const char *pass;     /* default pool password from config-data.js */
     bool forces_cpu_off;  /* QBQ requires CPU mining off               */
+    double block_time_s;  /* fallback emission metadata (MS3)          */
+    double block_reward;  /* fallback emission metadata (MS3)          */
+    bool default_spec_mode; /* spec-mining eligible default (MS3)      */
 } fleet_coin_t;
 
 static const fleet_coin_t fleet_coin_table[FLEET_COIN_COUNT] = {
-    { "htn", "HTN · Hoosat", "hoohash", { NULL }, true, true, "x", false },
-    { "pepew", "PEPEW · PEPEPOW", "hoohash", { "--pepew", NULL }, true, true, "c=PEPEW", false },
-    { "mca", "MCA · Mercatura", "mercahash2", { "--mca", NULL }, true, true, "x", false },
-    { "xel", "XEL · Xelis", "xelisv3", { "--xel", NULL }, true, true, "x", false },
-    { "fdcx", "FDCX · FearDC", "fdcxhash", { "--fdcx", NULL }, true, false, "x", false },
-    { "powm", "POWM · PowMachina", "powm", { "--powm", NULL }, true, true, "x", false },
-    { "ember", "Nember · EmberPow", "emberpow", { "--emberpow", NULL }, true, false, "x", false },
-    { "prl", "PRL · Pearl", "pearlhash", { "--prl", NULL }, true, false, "x", false },
-    { "qtc", "QTC · Quantus", "quantus", { "--qtc", NULL }, true, false, "x", false },
-    { "z0", "Z0 · z0 Network", "qpow", { "--z0", NULL }, true, false, "x", false },
-    { "trai", "TRAI · Tenrai", "tenq", { "--trai", NULL }, true, false, "x", false },
-    { "qbq", "QBQ · Qubiqoin", "qubiqoin", { "--qbq", NULL }, true, false, "x", true },
+    { "htn", "HTN · Hoosat", "hoohash", { NULL }, true, true, "x", false, 1.0, 50.0, false },
+    { "pepew", "PEPEW · PEPEPOW", "hoohash", { "--pepew", NULL }, true, true, "c=PEPEW", false, 120.0, 500.0, false },
+    { "mca", "MCA · Mercatura", "mercahash2", { "--mca", NULL }, true, true, "x", false, 60.0, 25.0, false },
+    { "xel", "XEL · Xelis", "xelisv3", { "--xel", NULL }, true, true, "x", false, 15.0, 10.0, false },
+    { "fdcx", "FDCX · FearDC", "fdcxhash", { "--fdcx", NULL }, true, false, "x", false, 60.0, 10.0, true },
+    { "powm", "POWM · PowMachina", "powm", { "--powm", NULL }, true, true, "x", false, 30.0, 5.0, true },
+    { "ember", "Nember · EmberPow", "emberpow", { "--emberpow", NULL }, true, false, "x", false, 60.0, 10.0, true },
+    { "prl", "PRL · Pearl", "pearlhash", { "--prl", NULL }, true, false, "x", false, 15.0, 2.0, false },
+    { "qtc", "QTC · Quantus", "quantus", { "--qtc", NULL }, true, false, "x", false, 60.0, 10.0, false },
+    { "z0", "Z0 · z0 Network", "qpow", { "--z0", NULL }, true, false, "x", false, 60.0, 10.0, true },
+    { "trai", "TRAI · Tenrai", "tenq", { "--trai", NULL }, true, false, "x", false, 60.0, 10.0, true },
+    { "qbq", "QBQ · Qubiqoin", "qubiqoin", { "--qbq", NULL }, true, false, "x", true, 60.0, 10.0, true },
 };
 
 #define FLEET_ALGO_COUNT 11u
