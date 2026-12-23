@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L /* strtok_r, inet_pton */
 
 #include "fleet_proto.h"
+#include "fleet_coins.h"
 
 #include "yyjson.h"
 
@@ -300,6 +301,12 @@ int fleet_telemetry_to_json(const fleet_telemetry_t *t, char *buf,
         yyjson_mut_obj_add_strn(doc, root, "flight", t->flight,
                                 strlen(t->flight));
 
+    /* MS2 additive optional benchmark status marker (empty = idle/omitted
+     * so ordinary frames stay byte-identical and old hubs ignore it). */
+    if (t->bench_status[0])
+        yyjson_mut_obj_add_strn(doc, root, "bench_status", t->bench_status,
+                                strlen(t->bench_status));
+
     yyjson_mut_val *garr = yyjson_mut_obj_add_arr(doc, root, "gpus");
     int rc = FLEET_OK;
     if (!garr) {
@@ -403,6 +410,18 @@ static int telemetry_from_root(yyjson_val *root, fleet_telemetry_t *out)
         }
     }
 
+    /* MS2 benchmark status: OPTIONAL additive string. */
+    {
+        yyjson_val *bv = yyjson_obj_get(root, "bench_status");
+        if (bv && !yyjson_is_null(bv)) {
+            if (!yyjson_is_str(bv)) return FLEET_ERR_PARSE;
+            size_t bl = yyjson_get_len(bv);
+            if (bl >= sizeof out->bench_status) return FLEET_ERR_RANGE;
+            memcpy(out->bench_status, yyjson_get_str(bv), bl);
+            out->bench_status[bl] = '\0';
+        }
+    }
+
     yyjson_val *garr = yyjson_obj_get(root, "gpus");
     if (!garr || !yyjson_is_arr(garr)) return FLEET_ERR_PARSE;
     size_t n = yyjson_arr_size(garr);
@@ -452,6 +471,7 @@ static const char *cmd_tag(fleet_cmd_type_t t)
     case FLEET_CMD_SET_FLIGHT:       return "set_flight";
     case FLEET_CMD_IDLE:             return "idle";
     case FLEET_CMD_SET_DUAL_BALANCE: return "dual_balance";
+    case FLEET_CMD_BENCHMARK:        return "benchmark";
     }
     return NULL;
 }
@@ -532,6 +552,25 @@ static bool cmd_to_obj(yyjson_mut_doc *doc, yyjson_mut_val *obj,
     case FLEET_CMD_SET_DUAL_BALANCE:
         return yyjson_mut_obj_add_strn(doc, obj, "mode", c->dual_balance,
                                        strlen(c->dual_balance));
+    case FLEET_CMD_BENCHMARK: {
+        if (c->bench_algo_count == 0 ||
+            c->bench_algo_count > FLEET_BENCH_MAX_ALGOS)
+            return false;
+        yyjson_mut_val *aa = yyjson_mut_obj_add_arr(doc, obj, "algos");
+        if (!aa) return false;
+        for (uint8_t i = 0; i < c->bench_algo_count; ++i) {
+            if (!fleet_algo_known(c->bench_algos[i])) return false;
+            if (!yyjson_mut_arr_add_strn(doc, aa, c->bench_algos[i],
+                                         strlen(c->bench_algos[i])))
+                return false;
+        }
+        return yyjson_mut_obj_add_uint(doc, obj, "duration_s",
+                                       c->bench_duration_s) &&
+               yyjson_mut_obj_add_bool(doc, obj, "include_gpu",
+                                       c->bench_include_gpu) &&
+               yyjson_mut_obj_add_bool(doc, obj, "include_cpu",
+                                       c->bench_include_cpu);
+    }
     case FLEET_CMD_RESTART_MINER:
     case FLEET_CMD_REBOOT_HOST:
     case FLEET_CMD_REQUEST_FULL_SYNC:
@@ -677,6 +716,39 @@ static int cmd_from_obj(yyjson_val *obj, fleet_cmd_t *c)
                              sizeof c->flight_cpu_pass)))
                 return rc;
         }
+        return FLEET_OK;
+    }
+    if (sl == 9 && memcmp(s, "benchmark", 9) == 0) {
+        c->type = FLEET_CMD_BENCHMARK;
+        yyjson_val *aa = yyjson_obj_get(obj, "algos");
+        if (!aa || !yyjson_is_arr(aa)) return FLEET_ERR_PARSE;
+        size_t n = yyjson_arr_size(aa);
+        if (n == 0 || n > FLEET_BENCH_MAX_ALGOS) return FLEET_ERR_RANGE;
+        for (size_t i = 0; i < n; ++i) {
+            yyjson_val *av = yyjson_arr_get(aa, i);
+            if (!av || !yyjson_is_str(av)) return FLEET_ERR_PARSE;
+            size_t al = yyjson_get_len(av);
+            if (al == 0 || al >= FLEET_BENCH_ALGO_LEN) return FLEET_ERR_RANGE;
+            memcpy(c->bench_algos[i], yyjson_get_str(av), al);
+            c->bench_algos[i][al] = '\0';
+            if (!fleet_algo_known(c->bench_algos[i])) return FLEET_ERR_RANGE;
+            for (size_t j = 0; j < i; ++j)
+                if (strcmp(c->bench_algos[j], c->bench_algos[i]) == 0)
+                    return FLEET_ERR_RANGE;
+        }
+        c->bench_algo_count = (uint8_t)n;
+        uint64_t dur = 0;
+        if ((rc = rd_uint(obj, "duration_s", &dur))) return rc;
+        if (dur < FLEET_BENCH_DURATION_MIN ||
+            dur > FLEET_BENCH_DURATION_MAX)
+            return FLEET_ERR_RANGE;
+        c->bench_duration_s = (uint16_t)dur;
+        if ((rc = rd_bool(obj, "include_gpu", &c->bench_include_gpu)))
+            return rc;
+        if ((rc = rd_bool(obj, "include_cpu", &c->bench_include_cpu)))
+            return rc;
+        if (!c->bench_include_gpu && !c->bench_include_cpu)
+            return FLEET_ERR_RANGE;
         return FLEET_OK;
     }
     if (sl == 4 && memcmp(s, "sync", 4) == 0) {

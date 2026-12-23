@@ -56,6 +56,50 @@ static const fleet_coin_t fleet_coin_table[FLEET_COIN_COUNT] = {
     { "qbq", "QBQ · Qubiqoin", "qubiqoin", { "--qbq", NULL }, true, false, "x", true },
 };
 
+#define FLEET_ALGO_COUNT 11u
+
+/* Distinct miner-reported algorithm names in built-in coin-table order.
+ * Used by the fleet benchmark command/registry (MS2) so the hub and worker
+ * agree on the closed algorithm namespace without duplicating strings. */
+static const char *const fleet_algo_table[FLEET_ALGO_COUNT] = {
+    "hoohash",
+    "mercahash2",
+    "xelisv3",
+    "fdcxhash",
+    "powm",
+    "emberpow",
+    "pearlhash",
+    "quantus",
+    "qpow",
+    "tenq",
+    "qubiqoin",
+};
+
+static inline int fleet_algo_index(const char *algo)
+{
+    if (!algo) return -1;
+    for (size_t i = 0; i < FLEET_ALGO_COUNT; ++i)
+        if (strcmp(fleet_algo_table[i], algo) == 0) return (int)i;
+    return -1;
+}
+
+static inline bool fleet_algo_known(const char *algo)
+{
+    return fleet_algo_index(algo) >= 0;
+}
+
+/* Canonical coin id for an algorithm (first coin in the table that uses it):
+ * "hoohash" -> "htn", "tenq" -> "trai", etc. NULL for unknown algorithms. */
+static inline const char *fleet_algo_canonical_coin(const char *algo)
+{
+    if (!algo) return NULL;
+    for (size_t i = 0; i < FLEET_COIN_COUNT; ++i)
+        if (strcmp(fleet_coin_table[i].algo, algo) == 0)
+            return fleet_coin_table[i].id;
+    return NULL;
+}
+
+
 /* Every literal recipe flag across all coins — the coin-
  * selection namespace. When a flight switch rebuilds the
  * command line, these (plus the miner's own generic pool

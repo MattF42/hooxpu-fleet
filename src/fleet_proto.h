@@ -25,6 +25,15 @@
 #define FLEET_STR_MAX   160 /* pool URLs / pool users                        */
 #define FLEET_MAX_JSON  65536 /* hard cap on any fleet JSON document        */
 
+/* Yield calculator benchmark command (MS2). Closed algorithm namespace from
+ * fleet_coins.h (fleet_algo_table); duration is the total timed window per
+ * lane with the worker using a short internal warm-up. */
+#define FLEET_BENCH_MAX_ALGOS   16u
+#define FLEET_BENCH_ALGO_LEN    32u
+#define FLEET_BENCH_STATUS_MAX  96u
+#define FLEET_BENCH_DURATION_MIN 5u
+#define FLEET_BENCH_DURATION_MAX 300u
+
 /* "no change / unset" for OC integer fields */
 #define FLEET_OC_UNSET     (-1)
 /* gpu_id meaning "all GPUs on the rig" */
@@ -78,6 +87,10 @@ typedef struct {
      * hubs ignore the unknown key; this decoder treats it as optional
      * so pre-3.5 worker frames still decode. */
     char        flight[FLEET_NAME_MAX];
+
+    /* Yield benchmark status (MS2, additive OPTIONAL): "" when idle,
+     * "running:<algo>:<idx>/<total>", "done", or "error:<reason>". */
+    char        bench_status[FLEET_BENCH_STATUS_MAX];
 } fleet_telemetry_t;
 
 typedef enum {
@@ -92,6 +105,7 @@ typedef enum {
     FLEET_CMD_IDLE,           /* "idle": re-exec with --fleet-idle / resume    */
                               /* (uses `enable`: true=idle, false=resume)      */
     FLEET_CMD_SET_DUAL_BALANCE, /* "dual_balance": balanced/primary/secondary  */
+    FLEET_CMD_BENCHMARK,      /* "benchmark": timed yield benchmark (MS2)      */
 } fleet_cmd_type_t;
 
 typedef struct {
@@ -144,6 +158,14 @@ typedef struct {
 
     /* dual_balance: "balanced", "primary", or "secondary" */
     char dual_balance[16];
+
+    /* benchmark (MS2): closed algos[] list + duration + lane inclusion.
+     * Algo names must be in fleet_algo_table (fleet_coins.h). */
+    char     bench_algos[FLEET_BENCH_MAX_ALGOS][FLEET_BENCH_ALGO_LEN];
+    uint8_t  bench_algo_count;
+    uint16_t bench_duration_s;
+    bool     bench_include_gpu;
+    bool     bench_include_cpu;
 } fleet_cmd_t;
 
 /* node_id <-> 32-char lowercase hex (telemetry JSON "id" field). */

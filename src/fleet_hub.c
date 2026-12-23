@@ -283,9 +283,21 @@ static const char *flight_check_sheet(flight_sheet_t *s)
  * time (plan §2.4 "full resolved fields", immune to later upserts),
  * materialized back into a fleet_cmd_t at delivery.
  */
+/* Benchmark command payload snapshot (MS2): qcmd_t stores only an index
+ * into this ring (like H.resolved[] for set_flight) so the per-node queue
+ * stays compact. */
+typedef struct {
+    char     algos[FLEET_BENCH_MAX_ALGOS][FLEET_BENCH_ALGO_LEN];
+    uint8_t  algo_count;
+    uint16_t duration_s;
+    bool     include_gpu;
+    bool     include_cpu;
+} bench_plan_t;
+
 typedef struct {
     uint8_t  type;        /* fleet_cmd_type_t */
     uint8_t  flight_slot; /* valid iff type == FLEET_CMD_SET_FLIGHT    */
+    uint8_t  bench_slot;  /* valid iff type == FLEET_CMD_BENCHMARK     */
     int      gpu_id;
     int      core_lock;
     int      mem_lock;
@@ -454,6 +466,10 @@ typedef struct {
     /* set_flight order-time snapshots (ring, qcmd_t.flight_slot) */
     flight_sheet_t resolved[32];
     uint32_t resolved_wr;
+
+    /* MS2 benchmark command payload snapshots (ring, qcmd_t.bench_slot) */
+    bench_plan_t bench_plans[32];
+    uint32_t bench_plan_wr;
 
     /* Persistent hub state (--state-file): flight sheets, pins and
      * remembered rigs. RAM always; state_dirty marks unsaved changes. */
@@ -4530,6 +4546,179 @@ static void h_benchmark_prefs(conn_t *c, const char *body, size_t blen)
     }
 }
 
+/* POST /api/v1/rig/benchmark — admin-auth enqueue of FLEET_CMD_BENCHMARK
+ * (MS2). Body: {"node":"<32hex>", "algos":[...]?, "duration_s":20?,
+ * "include_gpu":true?, "include_cpu":true?}. Defaults: every known algo,
+ * 20 s, both lanes. The resolved plan is snapshotted in H.bench_plans[] and
+ * the compact per-node queue carries only its slot index. */
+static void h_rig_benchmark(conn_t *c, const char *body, size_t blen)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return;
+    }
+    if (blen == 0 || blen > BODY_MAX) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(body, blen, 0);
+    if (!doc) {
+        respond_err_token(c, 400, "bad_request");
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bench_plan_t plan;
+    memset(&plan, 0, sizeof plan);
+    plan.duration_s = 20;
+    plan.include_gpu = true;
+    plan.include_cpu = true;
+    char node_hex[33] = "";
+    const char *err = "bad_request";
+    int rc = 0;
+    if (!root || !yyjson_is_obj(root)) {
+        rc = 400;
+    } else {
+        yyjson_val *v = yyjson_obj_get(root, "node");
+        if (!v) v = yyjson_obj_get(root, "id");
+        if (!v || !yyjson_is_str(v) ||
+            yyjson_get_len(v) != 32) {
+            rc = 400;
+            err = "bad_node_id";
+        } else {
+            memcpy(node_hex, yyjson_get_str(v), 32);
+            node_hex[32] = '\0';
+            uint8_t id[FLEET_NODE_ID_LEN];
+            if (fleet_hex_to_id(node_hex, id) != FLEET_OK) {
+                rc = 400;
+                err = "bad_node_id";
+            } else {
+                fleet_id_to_hex(id, node_hex);
+            }
+        }
+
+        if (!rc && (v = yyjson_obj_get(root, "duration_s"))) {
+            if (!yyjson_is_int(v)) {
+                rc = 400;
+                err = "bad_duration";
+            } else {
+                int64_t d = yyjson_get_int(v);
+                if (d < (int64_t)FLEET_BENCH_DURATION_MIN ||
+                    d > (int64_t)FLEET_BENCH_DURATION_MAX) {
+                    rc = 400;
+                    err = "bad_duration";
+                } else {
+                    plan.duration_s = (uint16_t)d;
+                }
+            }
+        }
+
+        if (!rc && (v = yyjson_obj_get(root, "include_gpu"))) {
+            if (!yyjson_is_bool(v)) rc = 400;
+            else plan.include_gpu = yyjson_get_bool(v);
+        }
+        if (!rc && (v = yyjson_obj_get(root, "include_cpu"))) {
+            if (!yyjson_is_bool(v)) rc = 400;
+            else plan.include_cpu = yyjson_get_bool(v);
+        }
+        if (!rc && !plan.include_gpu && !plan.include_cpu) {
+            rc = 400;
+            err = "no_lanes";
+        }
+
+        if (!rc && (v = yyjson_obj_get(root, "algos"))) {
+            if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) == 0 ||
+                yyjson_arr_size(v) > FLEET_BENCH_MAX_ALGOS) {
+                rc = 400;
+                err = "bad_algos";
+            } else {
+                size_t n = yyjson_arr_size(v);
+                for (size_t i = 0; i < n && !rc; ++i) {
+                    yyjson_val *av = yyjson_arr_get(v, i);
+                    if (!av || !yyjson_is_str(av)) {
+                        rc = 400;
+                        err = "bad_algos";
+                        break;
+                    }
+                    size_t al = yyjson_get_len(av);
+                    char name[FLEET_BENCH_ALGO_LEN];
+                    if (al == 0 || al >= sizeof name) {
+                        rc = 400;
+                        err = "unknown_algo";
+                        break;
+                    }
+                    memcpy(name, yyjson_get_str(av), al);
+                    name[al] = '\0';
+                    if (!fleet_algo_known(name)) {
+                        rc = 400;
+                        err = "unknown_algo";
+                        break;
+                    }
+                    bool dup = false;
+                    for (uint8_t j = 0; j < plan.algo_count; ++j)
+                        if (strcmp(plan.algos[j], name) == 0) dup = true;
+                    if (dup) continue;
+                    memcpy(plan.algos[plan.algo_count], name, al + 1);
+                    plan.algo_count++;
+                }
+                if (!rc && plan.algo_count == 0) {
+                    rc = 400;
+                    err = "bad_algos";
+                }
+            }
+        } else if (!rc) {
+            for (size_t i = 0; i < FLEET_ALGO_COUNT &&
+                               plan.algo_count < FLEET_BENCH_MAX_ALGOS; ++i) {
+                snprintf(plan.algos[plan.algo_count],
+                         FLEET_BENCH_ALGO_LEN, "%s",
+                         fleet_algo_table[i]);
+                plan.algo_count++;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    if (rc != 0) {
+        respond_err_token(c, rc, err);
+        return;
+    }
+
+    uint8_t id[FLEET_NODE_ID_LEN];
+    if (fleet_hex_to_id(node_hex, id) != FLEET_OK) {
+        respond_err_token(c, 400, "bad_node_id");
+        return;
+    }
+    node_slot_t *n = node_find(id);
+    if (!n) {
+        respond_err_token(c, 404, "unknown_rig");
+        return;
+    }
+
+    uint8_t slot = (uint8_t)(H.bench_plan_wr++ % 32u);
+    H.bench_plans[slot] = plan;
+    qcmd_t cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.type = (uint8_t)FLEET_CMD_BENCHMARK;
+    cmd.gpu_id = FLEET_CMD_ALL_GPUS;
+    cmd.bench_slot = slot;
+    cmd.cmd_id = H.cmd_next++;
+    unsigned dropped = 0;
+    cmd_enqueue(n, &cmd, &dropped);
+
+    char out[256];
+    int ol = snprintf(out, sizeof out,
+                      "{\"ok\":true,\"queued\":1,\"duration_s\":%u,"
+                      "\"algos\":%u,\"include_gpu\":%s,\"include_cpu\":%s}",
+                      (unsigned)plan.duration_s,
+                      (unsigned)plan.algo_count,
+                      plan.include_gpu ? "true" : "false",
+                      plan.include_cpu ? "true" : "false");
+    respond(c, 200, CT_JSON, out, (size_t)ol, NULL);
+}
+
 /* --------------------------------------------------------- route handlers */
 
 static void h_heartbeat(conn_t *c, const char *body, size_t blen)
@@ -4589,6 +4778,14 @@ static void h_heartbeat(conn_t *c, const char *body, size_t blen)
             qs->flight_slot < 32u) {
             flight_cmd_from_sheet(d, &H.resolved[qs->flight_slot],
                                   qs->cmd_id);
+        } else if (qs->type == FLEET_CMD_BENCHMARK &&
+                   qs->bench_slot < 32u) {
+            const bench_plan_t *bp = &H.bench_plans[qs->bench_slot];
+            memcpy(d->bench_algos, bp->algos, sizeof d->bench_algos);
+            d->bench_algo_count = bp->algo_count;
+            d->bench_duration_s = bp->duration_s;
+            d->bench_include_gpu = bp->include_gpu;
+            d->bench_include_cpu = bp->include_cpu;
         } else if (qs->type == FLEET_CMD_SET_POOL) {
             snprintf(d->pool_url, sizeof d->pool_url, "%s", qs->url);
             snprintf(d->pool_user, sizeof d->pool_user, "%s", qs->user);
@@ -4824,6 +5021,10 @@ static void h_fleet(conn_t *c)
         if (s->tele.flight[0])
             yyjson_mut_obj_add_strn(doc, r, "flight", s->tele.flight,
                                     strlen(s->tele.flight));
+        if (s->tele.bench_status[0])
+            yyjson_mut_obj_add_strn(doc, r, "bench_status",
+                                    s->tele.bench_status,
+                                    strlen(s->tele.bench_status));
 
         yyjson_mut_val *garr = yyjson_mut_obj_add_arr(doc, r, "gpus");
         if (!garr) goto oom;
@@ -6029,6 +6230,7 @@ static void handle_request(conn_t *c)
         (c->method == M_POST || c->method == M_DELETE) &&
         (strcmp(p, "/api/v1/cmd") == 0 || strcmp(p, "/api/v1/flights") == 0 ||
          strcmp(p, "/api/v1/rig/delete") == 0 || strcmp(p, "/api/v1/rig/pin") == 0 ||
+         strcmp(p, "/api/v1/rig/benchmark") == 0 ||
          strcmp(p, "/api/v1/benchmarks") == 0 ||
          strcmp(p, "/api/v1/benchmarks/report") == 0 ||
          strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
@@ -6083,6 +6285,10 @@ static void handle_request(conn_t *c)
         h_pin_check(c, body, blen);
         return;
     }
+    if (c->method == M_POST && strcmp(p, "/api/v1/rig/benchmark") == 0) {
+        h_rig_benchmark(c, body, blen);
+        return;
+    }
     if (c->method == M_GET && strcmp(p, "/api/v1/benchmarks") == 0) {
         h_benchmarks_get(c);
         return;
@@ -6130,6 +6336,7 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/rig/delete") == 0 ||
         strcmp(p, "/api/v1/rig/pin") == 0 ||
         strcmp(p, "/api/v1/rig/pin/check") == 0 ||
+        strcmp(p, "/api/v1/rig/benchmark") == 0 ||
         strcmp(p, "/api/v1/benchmarks") == 0 ||
         strcmp(p, "/api/v1/benchmarks/report") == 0 ||
         strcmp(p, "/api/v1/benchmarks/prefs") == 0 ||
