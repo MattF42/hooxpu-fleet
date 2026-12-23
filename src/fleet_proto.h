@@ -112,6 +112,16 @@ typedef enum {
 } fleet_cmd_type_t;
 
 typedef struct {
+    int gpu_id;
+    int core_lock;
+    int mem_lock;
+    int core_off;
+    int mem_off;
+    int fan_pct;
+    int power_limit_w;
+} fleet_oc_entry_t;
+
+typedef struct {
     fleet_cmd_type_t type;
     uint64_t cmd_id; /* hub-assigned, worker echoes in acks */
     int      gpu_id; /* FLEET_CMD_ALL_GPUS == all GPUs on the rig */
@@ -169,6 +179,11 @@ typedef struct {
     uint16_t bench_duration_s;
     bool     bench_include_gpu;
     bool     bench_include_cpu;
+
+    /* set_flight (per-rig persisted OC settings): optional additive array.
+     * Older workers ignore unknown keys and keep their boot OC flags. */
+    uint8_t flight_oc_count;
+    fleet_oc_entry_t flight_oc[FLEET_MAX_GPUS];
 } fleet_cmd_t;
 
 /* node_id <-> 32-char lowercase hex (telemetry JSON "id" field). */

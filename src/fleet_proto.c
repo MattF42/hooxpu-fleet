@@ -561,6 +561,24 @@ static bool cmd_to_obj(yyjson_mut_doc *doc, yyjson_mut_val *obj,
                                          strlen(c->flight_cpu_pass)))
                 return false;
         }
+        if (c->flight_oc_count) {
+            if (c->flight_oc_count > FLEET_MAX_GPUS) return false;
+            yyjson_mut_val *oa = yyjson_mut_obj_add_arr(doc, obj, "oc");
+            if (!oa) return false;
+            for (uint8_t i = 0; i < c->flight_oc_count; ++i) {
+                const fleet_oc_entry_t *oe = &c->flight_oc[i];
+                yyjson_mut_val *eo = yyjson_mut_arr_add_obj(doc, oa);
+                if (!eo ||
+                    !yyjson_mut_obj_add_int(doc, eo, "gpu", oe->gpu_id) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "cl", oe->core_lock) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "ml", oe->mem_lock) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "co", oe->core_off) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "mo", oe->mem_off) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "fan", oe->fan_pct) ||
+                    !yyjson_mut_obj_add_int(doc, eo, "pw", oe->power_limit_w))
+                    return false;
+            }
+        }
         return true;
     case FLEET_CMD_SET_DUAL_BALANCE:
         return yyjson_mut_obj_add_strn(doc, obj, "mode", c->dual_balance,
@@ -728,6 +746,26 @@ static int cmd_from_obj(yyjson_val *obj, fleet_cmd_t *c)
                 (rc = rd_str(pv, "pass", c->flight_cpu_pass,
                              sizeof c->flight_cpu_pass)))
                 return rc;
+        }
+        yyjson_val *oa = yyjson_obj_get(obj, "oc");
+        if (oa && !yyjson_is_null(oa)) {
+            if (!yyjson_is_arr(oa)) return FLEET_ERR_PARSE;
+            size_t on = yyjson_arr_size(oa);
+            if (on > FLEET_MAX_GPUS) return FLEET_ERR_RANGE;
+            for (size_t i = 0; i < on; ++i) {
+                yyjson_val *eo = yyjson_arr_get(oa, i);
+                if (!eo || !yyjson_is_obj(eo)) return FLEET_ERR_PARSE;
+                fleet_oc_entry_t *oe = &c->flight_oc[i];
+                if ((rc = rd_int(eo, "gpu", &oe->gpu_id)) ||
+                    (rc = rd_int(eo, "cl", &oe->core_lock)) ||
+                    (rc = rd_int(eo, "ml", &oe->mem_lock)) ||
+                    (rc = rd_int(eo, "co", &oe->core_off)) ||
+                    (rc = rd_int(eo, "mo", &oe->mem_off)) ||
+                    (rc = rd_int(eo, "fan", &oe->fan_pct)) ||
+                    (rc = rd_int(eo, "pw", &oe->power_limit_w)))
+                    return rc;
+                c->flight_oc_count = (uint8_t)(i + 1);
+            }
         }
         return FLEET_OK;
     }

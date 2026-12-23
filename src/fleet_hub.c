@@ -374,6 +374,7 @@ typedef struct {
     uint64_t last_ms;
     uint64_t beats;
     uint8_t  prev_status; /* 0 unknown, 1 online, 2 stale, 3 offline */
+    char     active_sheet[FLEET_NAME_MAX]; /* active flight sheet on this rig */
     fleet_telemetry_t tele;
     qcmd_t q[CMDQ_CAP];
     uint32_t qh; /* ring head (next to deliver) */
@@ -386,6 +387,17 @@ typedef struct {
     char     key_hex[2 * FLEET_NODE_ID_LEN + 1];
     char     name[FLEET_NAME_MAX];
 } pin_slot_t;
+
+#define FLEET_HUB_RIG_OC_MAX 512u
+/* Per-rig, per-active-flight-sheet GPU OC overrides. One flight sheet can
+ * be applied to multiple rigs, so the OC values are keyed by (rig, sheet,
+ * gpu), never stored globally on the sheet. */
+typedef struct {
+    bool     used;
+    uint8_t  node_id[FLEET_NODE_ID_LEN];
+    char     sheet[FLEET_NAME_MAX];
+    fleet_oc_entry_t oc;
+} rig_oc_slot_t;
 
 typedef struct {
     bool     used;
@@ -466,6 +478,7 @@ typedef struct {
 
     node_slot_t nodes[FLEET_HUB_MAX_NODES];
     pin_slot_t pins[FLEET_HUB_MAX_NODES];
+    rig_oc_slot_t rig_oc[FLEET_HUB_RIG_OC_MAX];
 
     fleet_replay_t replay;
     uint64_t cmd_next; /* monotonic command id, starts at 1 */
@@ -2019,11 +2032,8 @@ static node_slot_t *node_upsert(const fleet_telemetry_t *t)
     bool persist = false;
     if (!s) {
         s = node_claim();
+        memset(s, 0, sizeof *s);
         s->used = true;
-        s->qh = 0;
-        s->qc = 0;
-        s->beats = 0;
-        s->prev_status = 0;
         persist = true;
     } else if (!telemetry_stable_equal(&s->tele, t)) {
         persist = true;
@@ -4013,6 +4023,9 @@ static const char *market_status_str(void)
 
 /* --------------------------------------------------- persistent state */
 
+static rig_oc_slot_t *rig_oc_lookup(const uint8_t id[FLEET_NODE_ID_LEN],
+                                    const char *sheet, int gpu, bool create);
+
 static bool state_parse_sheet(yyjson_val *o, flight_sheet_t *s)
 {
     memset(s, 0, sizeof *s);
@@ -4209,6 +4222,46 @@ static int state_load(void)
             slot->tele.flight[0] = '\0'; /* transient switch marker */
             slot->last_ms = (now > H.offline_ms)
                                 ? now - H.offline_ms - 1 : 0;
+        }
+    }
+
+    /* per-rig, per-sheet OC overrides (optional; newer state files) */
+    yyjson_val *roa = yyjson_obj_get(root, "rig_oc");
+    if (roa && yyjson_is_arr(roa)) {
+        size_t cnt = yyjson_arr_size(roa);
+        for (size_t i = 0; i < cnt; ++i) {
+            yyjson_val *o = yyjson_arr_get(roa, i);
+            if (!o || !yyjson_is_obj(o)) continue;
+            yyjson_val *nv = yyjson_obj_get(o, "node");
+            yyjson_val *sv = yyjson_obj_get(o, "sheet");
+            yyjson_val *gv = yyjson_obj_get(o, "gpu");
+            if (!nv || !yyjson_is_str(nv) || yyjson_get_len(nv) != 32 ||
+                !sv || !yyjson_is_str(sv) ||
+                yyjson_get_len(sv) >= FLEET_NAME_MAX ||
+                !gv || !yyjson_is_int(gv))
+                continue;
+            char hex[33];
+            memcpy(hex, yyjson_get_str(nv), 32);
+            hex[32] = '\0';
+            uint8_t id[FLEET_NODE_ID_LEN];
+            if (fleet_hex_to_id(hex, id) != FLEET_OK) continue;
+            char sheet[FLEET_NAME_MAX];
+            size_t sl = yyjson_get_len(sv);
+            memcpy(sheet, yyjson_get_str(sv), sl);
+            sheet[sl] = '\0';
+            int gpu = (int)yyjson_get_int(gv);
+            rig_oc_slot_t *e = rig_oc_lookup(id, sheet, gpu, true);
+            if (!e) continue;
+            struct { const char *k; int *p; } fields[] = {
+                {"cl", &e->oc.core_lock}, {"ml", &e->oc.mem_lock},
+                {"co", &e->oc.core_off}, {"mo", &e->oc.mem_off},
+                {"fan", &e->oc.fan_pct}, {"pw", &e->oc.power_limit_w},
+            };
+            for (size_t k = 0; k < sizeof fields / sizeof fields[0]; ++k) {
+                yyjson_val *v = yyjson_obj_get(o, fields[k].k);
+                if (v && yyjson_is_int(v))
+                    *fields[k].p = (int)yyjson_get_int(v);
+            }
         }
     }
 
@@ -4531,6 +4584,32 @@ static bool state_save(void)
     }
     free(tbuf);
 
+    /* per-rig, per-active-sheet OC overrides */
+    if (!oom) {
+        yyjson_mut_val *oa = yyjson_mut_obj_add_arr(doc, root, "rig_oc");
+        if (!oa) oom = 1;
+        for (size_t i = 0; i < FLEET_HUB_RIG_OC_MAX && !oom; ++i) {
+            const rig_oc_slot_t *e = &H.rig_oc[i];
+            if (!e->used) continue;
+            char hex[2 * FLEET_NODE_ID_LEN + 1];
+            fleet_id_to_hex(e->node_id, hex);
+            yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, oa);
+            oom = !o ||
+                  !yyjson_mut_obj_add_strn(doc, o, "node", hex,
+                                           strlen(hex)) ||
+                  !yyjson_mut_obj_add_strn(doc, o, "sheet", e->sheet,
+                                           strlen(e->sheet)) ||
+                  !yyjson_mut_obj_add_int(doc, o, "gpu", e->oc.gpu_id) ||
+                  !yyjson_mut_obj_add_int(doc, o, "cl", e->oc.core_lock) ||
+                  !yyjson_mut_obj_add_int(doc, o, "ml", e->oc.mem_lock) ||
+                  !yyjson_mut_obj_add_int(doc, o, "co", e->oc.core_off) ||
+                  !yyjson_mut_obj_add_int(doc, o, "mo", e->oc.mem_off) ||
+                  !yyjson_mut_obj_add_int(doc, o, "fan", e->oc.fan_pct) ||
+                  !yyjson_mut_obj_add_int(doc, o, "pw",
+                                          e->oc.power_limit_w);
+        }
+    }
+
     /* private benchmark registry + sharing prefs (MS1) */
     yyjson_mut_val *ba = NULL;
     if (!oom) {
@@ -4654,6 +4733,77 @@ static bool state_save(void)
     else fprintf(stderr, "[FLEET] state-file save FAILED: %s\n",
                  H.cfg.state_file);
     return ok;
+}
+
+static const char *node_active_sheet_name(const node_slot_t *n)
+{
+    if (n->active_sheet[0]) return n->active_sheet;
+    const char *pn = pin_get(n->tele.node_id);
+    return pn ? pn : "";
+}
+
+static rig_oc_slot_t *rig_oc_lookup(const uint8_t id[FLEET_NODE_ID_LEN],
+                                    const char *sheet, int gpu, bool create)
+{
+    if (!sheet || !sheet[0] || gpu < 0 || gpu >= FLEET_MAX_GPUS) return NULL;
+    rig_oc_slot_t *free_slot = NULL;
+    for (size_t i = 0; i < FLEET_HUB_RIG_OC_MAX; ++i) {
+        rig_oc_slot_t *e = &H.rig_oc[i];
+        if (!e->used) {
+            if (!free_slot) free_slot = e;
+            continue;
+        }
+        if (e->oc.gpu_id == gpu &&
+            memcmp(e->node_id, id, FLEET_NODE_ID_LEN) == 0 &&
+            strcmp(e->sheet, sheet) == 0)
+            return e;
+    }
+    if (!create || !free_slot) return NULL;
+    memset(free_slot, 0, sizeof *free_slot);
+    free_slot->used = true;
+    memcpy(free_slot->node_id, id, FLEET_NODE_ID_LEN);
+    snprintf(free_slot->sheet, sizeof free_slot->sheet, "%s", sheet);
+    free_slot->oc.gpu_id = gpu;
+    free_slot->oc.core_lock = FLEET_OC_UNSET;
+    free_slot->oc.mem_lock = FLEET_OC_UNSET;
+    free_slot->oc.core_off = FLEET_OC_UNSET;
+    free_slot->oc.mem_off = FLEET_OC_UNSET;
+    free_slot->oc.fan_pct = FLEET_OC_UNSET;
+    free_slot->oc.power_limit_w = FLEET_OC_UNSET;
+    return free_slot;
+}
+
+static bool rig_oc_record(node_slot_t *n, int gpu,
+                          const fleet_oc_entry_t *vals)
+{
+    if (!n || gpu < 0 || gpu >= FLEET_MAX_GPUS) return false;
+    const char *sheet = node_active_sheet_name(n);
+    if (!sheet || !sheet[0]) return false;
+    rig_oc_slot_t *e = rig_oc_lookup(n->tele.node_id, sheet, gpu, true);
+    if (!e) return false;
+    if (vals->core_lock != FLEET_OC_UNSET) e->oc.core_lock = vals->core_lock;
+    if (vals->mem_lock != FLEET_OC_UNSET) e->oc.mem_lock = vals->mem_lock;
+    if (vals->core_off != FLEET_OC_UNSET) e->oc.core_off = vals->core_off;
+    if (vals->mem_off != FLEET_OC_UNSET) e->oc.mem_off = vals->mem_off;
+    if (vals->fan_pct != FLEET_OC_UNSET) e->oc.fan_pct = vals->fan_pct;
+    if (vals->power_limit_w != FLEET_OC_UNSET)
+        e->oc.power_limit_w = vals->power_limit_w;
+    return true;
+}
+
+static void flight_cmd_attach_oc(fleet_cmd_t *d, const node_slot_t *n,
+                                 const char *sheet)
+{
+    d->flight_oc_count = 0;
+    if (!sheet || !sheet[0]) return;
+    for (size_t i = 0; i < FLEET_HUB_RIG_OC_MAX; ++i) {
+        const rig_oc_slot_t *e = &H.rig_oc[i];
+        if (!e->used || strcmp(e->sheet, sheet) != 0 ||
+            memcmp(e->node_id, n->tele.node_id, FLEET_NODE_ID_LEN) != 0)
+            continue;
+        if (d->flight_oc_count >= FLEET_MAX_GPUS) break;
+        d->flight_oc[d->flight_oc_count++] = e->oc;
+    }
 }
 
 /* Fill a wire set_flight command from a sheet. cmd_id == 0 is the synthetic
@@ -4816,7 +4966,10 @@ static void h_pin_check(conn_t *c, const char *body, size_t blen)
     node_slot_t *ns = node_find(id);
     const char *pname = (ns && ns->pin_override) ? NULL : pin_get(id);
     const flight_sheet_t *fs = pname ? flight_find(pname) : NULL;
-    if (fs) flight_cmd_from_sheet(&pin, fs, 0);
+    if (fs) {
+        flight_cmd_from_sheet(&pin, fs, 0);
+        if (ns) flight_cmd_attach_oc(&pin, ns, fs->name);
+    }
     static char buf[FLEET_MAX_JSON];
     size_t olen = 0;
     if (fleet_cmds_to_json(fs ? &pin : NULL, fs ? 1 : 0, buf, sizeof buf,
@@ -6336,6 +6489,8 @@ static void h_heartbeat(conn_t *c, const char *body, size_t blen)
             qs->flight_slot < 32u) {
             flight_cmd_from_sheet(d, &H.resolved[qs->flight_slot],
                                   qs->cmd_id);
+            flight_cmd_attach_oc(d, n,
+                                 H.resolved[qs->flight_slot].name);
         } else if (qs->type == FLEET_CMD_BENCHMARK &&
                    qs->bench_slot < 32u) {
             const bench_plan_t *bp = &H.bench_plans[qs->bench_slot];
@@ -6355,7 +6510,12 @@ static void h_heartbeat(conn_t *c, const char *body, size_t blen)
     {
         const char *pn = n->pin_override ? NULL : pin_get(tele.node_id);
         const flight_sheet_t *pfs = pn ? flight_find(pn) : NULL;
-        if (pfs && dn < CMDQ_CAP + 1) flight_cmd_from_sheet(&drained[dn++], pfs, 0);
+        if (pfs && dn < CMDQ_CAP + 1) {
+            flight_cmd_from_sheet(&drained[dn], pfs, 0);
+            flight_cmd_attach_oc(&drained[dn], n, pfs->name);
+            snprintf(n->active_sheet, sizeof n->active_sheet, "%s", pfs->name);
+            dn++;
+        }
     }
     n->qh = (n->qh + qd) % CMDQ_CAP;
     n->qc -= qd;
@@ -7658,6 +7818,7 @@ static void h_cmd(conn_t *c, const char *body, size_t blen)
             break;
         }
 
+        bool oc_changed = false;
         for (uint32_t i = 0; i < n_targets; ++i) {
             qcmd_t cmd = base;
             if (batch) cmd.gpu_id = devices[i];
@@ -7665,6 +7826,33 @@ static void h_cmd(conn_t *c, const char *body, size_t blen)
             if (type == FLEET_CMD_SET_FLIGHT)
                 targets[i]->pin_override = override_pin;
             cmd_enqueue(targets[i], &cmd, &dropped);
+            if (type == FLEET_CMD_SET_FLIGHT && base.flight_slot < 32u) {
+                snprintf(targets[i]->active_sheet,
+                         sizeof targets[i]->active_sheet, "%s",
+                         H.resolved[base.flight_slot].name);
+            }
+            if (type == FLEET_CMD_SET_OC) {
+                fleet_oc_entry_t ov;
+                memset(&ov, 0, sizeof ov);
+                ov.gpu_id = cmd.gpu_id;
+                ov.core_lock = base.core_lock;
+                ov.mem_lock = base.mem_lock;
+                ov.core_off = base.core_off;
+                ov.mem_off = base.mem_off;
+                ov.fan_pct = base.fan_pct;
+                ov.power_limit_w = base.power_limit_w;
+                if (cmd.gpu_id >= 0) {
+                    if (rig_oc_record(targets[i], cmd.gpu_id, &ov))
+                        oc_changed = true;
+                } else {
+                    for (uint32_t g = 0;
+                         g < targets[i]->tele.gpu_count; ++g) {
+                        if (rig_oc_record(targets[i],
+                                          targets[i]->tele.gpus[g].id, &ov))
+                            oc_changed = true;
+                    }
+                }
+            }
             if (getenv("FLEET_HUB_DEBUG")) {
                 char hx[2 * FLEET_NODE_ID_LEN + 1];
                 fleet_id_to_hex(targets[i]->tele.node_id, hx);
@@ -7673,6 +7861,10 @@ static void h_cmd(conn_t *c, const char *body, size_t blen)
                         yyjson_get_str(tagv), hx, targets[i]->qc);
             }
             queued++;
+        }
+        if (oc_changed) {
+            H.state_dirty = true;
+            state_save();
         }
 
         char out[96];
