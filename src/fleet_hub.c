@@ -3131,6 +3131,13 @@ static bool bench_device_key_valid(const char *k)
 }
 
 /* http(s) URL, bounded, printable, no whitespace. */
+static bool bench_url_legacy_default(const char *u)
+{
+    return strcmp(u, "https://htn-dl.foztor.net/fleet/benchmarks.json") == 0 ||
+           strcmp(u, "https://hooxpu.foztor.net/fleet/benchmarks.json") == 0 ||
+           strcmp(u, "https://hooxpu.foztor.net/api/v1/benchmarks") == 0;
+}
+
 static bool bench_url_valid(const char *u)
 {
     if (!u) return false;
@@ -4256,7 +4263,15 @@ static int state_load(void)
             if (l < sizeof url) {
                 memcpy(url, yyjson_get_str(v), l);
                 url[l] = '\0';
-                if (bench_url_valid(url))
+                if (bench_url_valid(url) && bench_url_legacy_default(url)) {
+                    snprintf(H.bench_prefs.public_db_url,
+                             sizeof H.bench_prefs.public_db_url, "%s",
+                             FLEET_DEFAULT_PUBLIC_BENCH_URL);
+                    H.state_dirty = true;
+                    fprintf(stderr, "[FLEET] state-file: migrated legacy "
+                            "bench_prefs.public_db_url to %s\n",
+                            FLEET_DEFAULT_PUBLIC_BENCH_URL);
+                } else if (bench_url_valid(url))
                     snprintf(H.bench_prefs.public_db_url,
                              sizeof H.bench_prefs.public_db_url, "%s", url);
                 else
