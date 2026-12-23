@@ -40,16 +40,21 @@
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -59,6 +64,7 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -201,28 +207,38 @@ static bool flight_cpu_from_json(yyjson_val *root, flight_sheet_t *s)
                                    s->cpu_pass, sizeof s->cpu_pass);
 }
 
-/* Validates a sheet against the generated coin/pair tables, normalizing a
+/* Active coin table lookups: compiled-in fleet_coins.h unless a verified
+ * content override loaded a dynamic coins.json (Phase 2). Implemented after
+ * hub_t/H so both sources are visible. */
+static int hexval(char c);
+static bool active_coin_fields(const char *id, bool *gpu, bool *cpu,
+                               bool *forces_cpu_off);
+static bool active_pair_order(const char *a, const char *b, bool *swapped);
+
+/* Validates a sheet against the active coin/pair tables, normalizing a
  * reversed dual pair so the core coin is always primary and the memory
  * coin is the dual secondary. Returns NULL when valid, else a short error
  * tag for the API/load log. */
 static const char *flight_check_sheet(flight_sheet_t *s)
 {
-    const fleet_coin_t *pc = fleet_coin_find(s->algo);
-    if (!pc) return "unknown_algo";
+    bool pgpu = false, pcpu = false, pfco = false;
+    if (!active_coin_fields(s->algo, &pgpu, &pcpu, &pfco))
+        return "unknown_algo";
     bool has_dual = s->dual_algo[0] != '\0';
     bool has_cpu = s->cpu_algo[0] != '\0';
     if (s->cpu_only) {
         if (has_dual || has_cpu || s->cpu_explicit) return "invalid_combo";
-        if (!pc->cpu) return "invalid_cpu";
+        if (!pcpu) return "invalid_cpu";
         return NULL;
     }
-    if (!pc->gpu) return "invalid_combo";
+    if (!pgpu) return "invalid_combo";
     if (has_dual) {
-        const fleet_coin_t *dc = fleet_coin_find(s->dual_algo);
-        if (!dc) return "unknown_algo";
-        if (!dc->gpu) return "invalid_dual";
+        bool dgpu = false, dcpu = false, dfco = false;
+        if (!active_coin_fields(s->dual_algo, &dgpu, &dcpu, &dfco))
+            return "unknown_algo";
+        if (!dgpu) return "invalid_dual";
         bool swap = false;
-        if (!fleet_coin_pair_order(s->algo, s->dual_algo, &swap))
+        if (!active_pair_order(s->algo, s->dual_algo, &swap))
             return "invalid_dual";
         if (swap) {
             char ta[FLEET_NAME_MAX], tu[FLEET_STR_MAX];
@@ -239,20 +255,21 @@ static const char *flight_check_sheet(flight_sheet_t *s)
             memcpy(s->dual_url, tu, sizeof tu);
             memcpy(s->dual_user, tw, sizeof tw);
             memcpy(s->dual_pass, tp, sizeof tp);
-            pc = fleet_coin_find(s->algo);
-            dc = fleet_coin_find(s->dual_algo);
-            if (!pc || !dc) return "invalid_dual";
+            if (!active_coin_fields(s->algo, &pgpu, &pcpu, &pfco) ||
+                !active_coin_fields(s->dual_algo, &dgpu, &dcpu, &dfco))
+                return "invalid_dual";
         }
-        if (pc->forces_cpu_off || dc->forces_cpu_off) {
+        if (pfco || dfco) {
             if (has_cpu) return "invalid_cpu";
         }
-    } else if (pc->forces_cpu_off && has_cpu) {
+    } else if (pfco && has_cpu) {
         return "invalid_cpu";
     }
     if (has_cpu) {
-        const fleet_coin_t *cc = fleet_coin_find(s->cpu_algo);
-        if (!cc) return "unknown_algo";
-        if (!cc->cpu) return "invalid_cpu";
+        bool cgpu = false, ccpu = false, cfco = false;
+        if (!active_coin_fields(s->cpu_algo, &cgpu, &ccpu, &cfco))
+            return "unknown_algo";
+        if (!ccpu) return "invalid_cpu";
     }
     return NULL;
 }
@@ -372,6 +389,49 @@ typedef struct {
     unsigned fails;
 } rl_slot_t;
 
+/* Content-update runtime state (Phase 1-3). */
+#define CONTENT_MAX_BYTES       (256u * 1024u)
+#define CONTENT_META_MAX_BYTES  (64u * 1024u)
+#define CONTENT_COINS_MAX_BYTES (128u * 1024u)
+#define CONTENT_MAX_COINS       64u
+#define CONTENT_MAX_PAIRS       128u
+#define CONTENT_OVERRIDE_UI     "fleet_ui_override.html.gz"
+#define CONTENT_OVERRIDE_COINS  "fleet_coins_override.json"
+#define CONTENT_OVERRIDE_META   "content_meta.json"
+
+typedef struct {
+    char id[FLEET_NAME_MAX];
+    char display[128];
+    char algo[FLEET_NAME_MAX];
+    char pass[64];
+    bool gpu;
+    bool cpu;
+    bool forces_cpu_off;
+} hub_coin_t;
+
+typedef struct {
+    bool active;
+    uint32_t coin_count;
+    hub_coin_t coins[CONTENT_MAX_COINS];
+    uint32_t pair_count;
+    char pairs[CONTENT_MAX_PAIRS][2][FLEET_NAME_MAX];
+} hub_coin_table_t;
+
+typedef struct {
+    bool present;
+    char content_version[64];
+    char min_hub_version[64];
+    bool requires_backend;
+    char backend_reason[192];
+    char ui_url[512];
+    char ui_sha256[65];
+    char coins_url[512];
+    char coins_sha256[65];
+    char changelog[512];
+    char sig[129];
+    bool signature_verified;
+} content_manifest_t;
+
 typedef struct {
     fleet_hub_cfg_t cfg;
     int      lfd;
@@ -424,6 +484,21 @@ typedef struct {
     uint32_t hist_len;
     uint32_t hist_pos; /* next write position */
 
+    /* Content updates: active override + last phone-home result. */
+    unsigned char *override_ui;
+    size_t         override_ui_len;
+    bool           override_active;
+    const char    *override_source; /* pending manifest source? unused */
+    content_manifest_t override_meta;
+    hub_coin_table_t coins_override;
+    char           builtin_ui_sha[65];
+    content_manifest_t pending;
+    bool           pending_valid;
+    bool           update_checked;
+    uint64_t       last_update_check_ms;
+    char           last_update_error[192];
+    uint64_t       next_update_check_ms;
+
     conn_t   conns[MAX_CONNS];
     conn_t  *by_fd[MAX_FDS];
 } hub_t;
@@ -444,6 +519,1205 @@ static void sse_broadcast(const char *frame, size_t len);
 static void sse_alert(const char *type, const char *id_hex,
                       const char *host);
 static bool state_save(void);
+
+/* ------------------------------------------------------- content updates */
+
+static bool active_coin_fields(const char *id, bool *gpu, bool *cpu,
+                               bool *forces_cpu_off)
+{
+    if (!id || !*id) return false;
+    if (H.coins_override.active) {
+        for (uint32_t i = 0; i < H.coins_override.coin_count; ++i) {
+            const hub_coin_t *c = &H.coins_override.coins[i];
+            if (strcmp(c->id, id) == 0) {
+                if (gpu) *gpu = c->gpu;
+                if (cpu) *cpu = c->cpu;
+                if (forces_cpu_off) *forces_cpu_off = c->forces_cpu_off;
+                return true;
+            }
+        }
+        return false;
+    }
+    const fleet_coin_t *c = fleet_coin_find(id);
+    if (!c) return false;
+    if (gpu) *gpu = c->gpu;
+    if (cpu) *cpu = c->cpu;
+    if (forces_cpu_off) *forces_cpu_off = c->forces_cpu_off;
+    return true;
+}
+
+static bool active_pair_order(const char *a, const char *b, bool *swapped)
+{
+    if (!a || !b) return false;
+    if (!H.coins_override.active)
+        return fleet_coin_pair_order(a, b, swapped);
+    for (uint32_t i = 0; i < H.coins_override.pair_count; ++i) {
+        const char *p0 = H.coins_override.pairs[i][0];
+        const char *p1 = H.coins_override.pairs[i][1];
+        if (strcmp(p0, a) == 0 && strcmp(p1, b) == 0) {
+            if (swapped) *swapped = false;
+            return true;
+        }
+        if (strcmp(p0, b) == 0 && strcmp(p1, a) == 0) {
+            if (swapped) *swapped = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sha256_buf_hex(const unsigned char *data, size_t len,
+                           char out[65])
+{
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int mdlen = 0;
+    if (!EVP_Digest(data, len, md, &mdlen, EVP_sha256(), NULL) ||
+        mdlen != 32)
+        return false;
+    static const char tbl[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out[2 * i] = tbl[md[i] >> 4];
+        out[2 * i + 1] = tbl[md[i] & 0x0f];
+    }
+    out[64] = '\0';
+    return true;
+}
+
+static bool hex64_valid(const char *s)
+{
+    if (!s || strlen(s) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return true;
+}
+
+static bool hex64_equal(const char *a, const char *b)
+{
+    if (!hex64_valid(a) || !hex64_valid(b)) return false;
+    for (size_t i = 0; i < 64; ++i)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+            return false;
+    return true;
+}
+
+static void next_ver_part(const char **p, unsigned long *v, bool *present)
+{
+    while (**p && !isdigit((unsigned char)**p)) (*p)++;
+    if (!**p) { *v = 0; *present = false; return; }
+    unsigned long n = 0;
+    while (isdigit((unsigned char)**p)) {
+        if (n < 100000000ul) n = n * 10ul + (unsigned long)(**p - '0');
+        (*p)++;
+    }
+    *v = n;
+    *present = true;
+}
+
+/* Numeric dotted-version comparison; suffixes/prefixes are skipped. */
+static int version_cmp(const char *a, const char *b)
+{
+    const char *pa = a ? a : "", *pb = b ? b : "";
+    for (int i = 0; i < 32; ++i) {
+        unsigned long va = 0, vb = 0;
+        bool ha = false, hb = false;
+        next_ver_part(&pa, &va, &ha);
+        next_ver_part(&pb, &vb, &hb);
+        if (!ha && !hb) return 0;
+        if (va != vb) return va < vb ? -1 : 1;
+        if (!ha && hb) return vb ? -1 : 0;
+        if (ha && !hb) return va ? 1 : 0;
+    }
+    return 0;
+}
+
+static bool version_at_least(const char *current, const char *required)
+{
+    if (!required || !*required) return true;
+    /* Development host builds report "dev"; never block them on version. */
+    if (!current || !*current || strcmp(current, "dev") == 0) return true;
+    return version_cmp(current, required) >= 0;
+}
+
+static int content_read_file(const char *path, unsigned char **out,
+                             size_t *out_len, size_t max,
+                             char *err, size_t errcap)
+{
+    *out = NULL;
+    *out_len = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        if (err && errcap) snprintf(err, errcap, "seek failed: %s", path);
+        fclose(f);
+        return -1;
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        if (err && errcap) snprintf(err, errcap, "tell failed: %s", path);
+        fclose(f);
+        return -1;
+    }
+    if ((unsigned long)sz > max) {
+        if (err && errcap)
+            snprintf(err, errcap, "%s too large (%ld > %zu)", path, sz, max);
+        fclose(f);
+        return -1;
+    }
+    rewind(f);
+    unsigned char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        fclose(f);
+        return -1;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    if (ferror(f) || n != (size_t)sz) {
+        if (err && errcap) snprintf(err, errcap, "read error: %s", path);
+        free(buf);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    *out = buf;
+    *out_len = n;
+    return 0;
+}
+
+static bool __attribute__((unused)) content_write_atomic(const char *path, const unsigned char *data,
+                                 size_t len, char *err, size_t errcap)
+{
+    char tmp[512];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) {
+        if (err && errcap) snprintf(err, errcap, "path too long");
+        return false;
+    }
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot write %.80s: %.60s", tmp, strerror(errno));
+        return false;
+    }
+    (void)fchmod(fileno(f), 0644);
+    size_t off = 0;
+    while (off < len) {
+        size_t w = fwrite(data + off, 1, len - off, f);
+        if (w == 0) break;
+        off += w;
+    }
+    bool ok = off == len && fflush(f) == 0;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "write/rename failed: %s", path);
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool content_copy_str(yyjson_val *o, const char *key, char *dst,
+                             size_t cap, bool required, bool *present,
+                             char *err, size_t errcap)
+{
+    if (present) *present = false;
+    yyjson_val *v = yyjson_obj_get(o, key);
+    if (!v || yyjson_is_null(v)) {
+        if (required) {
+            if (err && errcap) snprintf(err, errcap, "missing %s", key);
+            return false;
+        }
+        dst[0] = '\0';
+        return true;
+    }
+    if (!yyjson_is_str(v)) {
+        if (err && errcap) snprintf(err, errcap, "field %s must be string", key);
+        return false;
+    }
+    size_t l = yyjson_get_len(v);
+    if (l >= cap) {
+        if (err && errcap) snprintf(err, errcap, "field %s too long", key);
+        return false;
+    }
+    memcpy(dst, yyjson_get_str(v), l);
+    dst[l] = '\0';
+    if (present) *present = true;
+    return true;
+}
+
+static bool content_parse_manifest(const char *json, size_t len,
+                                   content_manifest_t *out,
+                                   char *err, size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) {
+        if (err && errcap) snprintf(err, errcap, "invalid JSON");
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (err && errcap) snprintf(err, errcap, "manifest root must be object");
+        return false;
+    }
+    bool ok = false;
+    do {
+        if (!content_copy_str(root, "content_version", out->content_version,
+                              sizeof out->content_version, true, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "min_hub_version", out->min_hub_version,
+                              sizeof out->min_hub_version, false, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "backend_reason", out->backend_reason,
+                              sizeof out->backend_reason, false, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "ui_url", out->ui_url,
+                              sizeof out->ui_url, true, NULL, err, errcap) ||
+            !content_copy_str(root, "ui_sha256", out->ui_sha256,
+                              sizeof out->ui_sha256, true, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "coins_url", out->coins_url,
+                              sizeof out->coins_url, false, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "coins_sha256", out->coins_sha256,
+                              sizeof out->coins_sha256, false, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "changelog", out->changelog,
+                              sizeof out->changelog, false, NULL,
+                              err, errcap) ||
+            !content_copy_str(root, "sig", out->sig, sizeof out->sig,
+                              false, NULL, err, errcap))
+            break;
+        if (!out->content_version[0]) {
+            if (err && errcap) snprintf(err, errcap, "empty content_version");
+            break;
+        }
+        if (!hex64_valid(out->ui_sha256)) {
+            if (err && errcap) snprintf(err, errcap, "invalid ui_sha256");
+            break;
+        }
+        if (out->coins_url[0] && !hex64_valid(out->coins_sha256)) {
+            if (err && errcap) snprintf(err, errcap, "invalid coins_sha256");
+            break;
+        }
+        if (out->coins_sha256[0] && !out->coins_url[0]) {
+            if (err && errcap) snprintf(err, errcap, "coins_sha256 without coins_url");
+            break;
+        }
+        yyjson_val *rb = yyjson_obj_get(root, "requires_backend");
+        if (rb && !yyjson_is_bool(rb)) {
+            if (err && errcap) snprintf(err, errcap, "requires_backend must be bool");
+            break;
+        }
+        out->requires_backend = rb && yyjson_get_bool(rb);
+        out->present = true;
+        ok = true;
+    } while (0);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool content_parse_coins(const unsigned char *buf, size_t len,
+                                hub_coin_table_t *tbl,
+                                char *err, size_t errcap)
+{
+    memset(tbl, 0, sizeof *tbl);
+    yyjson_doc *doc = yyjson_read((const char *)buf, len, 0);
+    if (!doc) {
+        if (err && errcap) snprintf(err, errcap, "coins.json invalid JSON");
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = false;
+    do {
+        if (!root || !yyjson_is_obj(root)) {
+            if (err && errcap) snprintf(err, errcap, "coins.json root must be object");
+            break;
+        }
+        yyjson_val *ca = yyjson_obj_get(root, "coins");
+        if (!ca || !yyjson_is_arr(ca)) {
+            if (err && errcap) snprintf(err, errcap, "coins.json missing coins[]");
+            break;
+        }
+        size_t n = yyjson_arr_size(ca);
+        if (n == 0 || n > CONTENT_MAX_COINS) {
+            if (err && errcap) snprintf(err, errcap, "coins.json coin count out of range");
+            break;
+        }
+        bool dup = false;
+        for (size_t i = 0; i < n && !dup; ++i) {
+            yyjson_val *co = yyjson_arr_get(ca, i);
+            if (!co || !yyjson_is_obj(co)) {
+                if (err && errcap) snprintf(err, errcap, "coins.json coin must be object");
+                dup = true; break;
+            }
+            hub_coin_t *hc = &tbl->coins[tbl->coin_count];
+            memset(hc, 0, sizeof *hc);
+            if (!content_copy_str(co, "id", hc->id, sizeof hc->id, true, NULL,
+                                  err, errcap) ||
+                !content_copy_str(co, "display", hc->display, sizeof hc->display,
+                                  false, NULL, err, errcap) ||
+                !content_copy_str(co, "algo", hc->algo, sizeof hc->algo,
+                                  false, NULL, err, errcap) ||
+                !content_copy_str(co, "pass", hc->pass, sizeof hc->pass,
+                                  false, NULL, err, errcap)) {
+                dup = true; break;
+            }
+            if (!hc->id[0] || !hc->algo[0] || !hc->pass[0]) {
+                if (!hc->pass[0]) snprintf(hc->pass, sizeof hc->pass, "x");
+                if (!hc->id[0]) {
+                    if (err && errcap) snprintf(err, errcap, "coins.json empty coin id");
+                    dup = true; break;
+                }
+            }
+            if (!hc->algo[0])
+                snprintf(hc->algo, sizeof hc->algo, "%s", hc->id);
+            yyjson_val *gv = yyjson_obj_get(co, "gpu");
+            yyjson_val *cv = yyjson_obj_get(co, "cpu");
+            if ((gv && !yyjson_is_bool(gv)) || (cv && !yyjson_is_bool(cv))) {
+                if (err && errcap) snprintf(err, errcap, "coins.json gpu/cpu must be bool");
+                dup = true; break;
+            }
+            hc->gpu = gv && yyjson_get_bool(gv);
+            hc->cpu = cv && yyjson_get_bool(cv);
+            yyjson_val *fv = yyjson_obj_get(co, "forces_cpu_off");
+            if (!fv) fv = yyjson_obj_get(co, "forcesCpuOff");
+            if (fv && !yyjson_is_bool(fv)) {
+                if (err && errcap) snprintf(err, errcap, "coins.json forces_cpu_off must be bool");
+                dup = true; break;
+            }
+            hc->forces_cpu_off = fv && yyjson_get_bool(fv);
+            for (uint32_t k = 0; k < tbl->coin_count; ++k) {
+                if (strcmp(tbl->coins[k].id, hc->id) == 0) {
+                    if (err && errcap) snprintf(err, errcap, "coins.json duplicate id %s", hc->id);
+                    dup = true; break;
+                }
+            }
+            if (!dup) tbl->coin_count++;
+        }
+        if (dup) break;
+        yyjson_val *pa = yyjson_obj_get(root, "compatiblePairs");
+        if (!pa) pa = yyjson_obj_get(root, "compatible_pairs");
+        if (pa && !yyjson_is_arr(pa)) {
+            if (err && errcap) snprintf(err, errcap, "coins.json compatiblePairs must be array");
+            break;
+        }
+        if (pa) {
+            size_t pn = yyjson_arr_size(pa);
+            if (pn > CONTENT_MAX_PAIRS) {
+                if (err && errcap) snprintf(err, errcap, "coins.json too many pairs");
+                break;
+            }
+            bool bad = false;
+            for (size_t i = 0; i < pn && !bad; ++i) {
+                yyjson_val *pv = yyjson_arr_get(pa, i);
+                if (!pv || !yyjson_is_arr(pv) || yyjson_arr_size(pv) != 2) {
+                    if (err && errcap) snprintf(err, errcap, "coins.json pair must be [a,b]");
+                    bad = true; break;
+                }
+                const char *a = NULL, *b = NULL;
+                size_t al = 0, bl = 0;
+                yyjson_val *av = yyjson_arr_get(pv, 0);
+                yyjson_val *bv = yyjson_arr_get(pv, 1);
+                if (av && yyjson_is_str(av) && bv && yyjson_is_str(bv)) {
+                    a = yyjson_get_str(av); al = yyjson_get_len(av);
+                    b = yyjson_get_str(bv); bl = yyjson_get_len(bv);
+                }
+                if (!a || !b || al == 0 || bl == 0 ||
+                    al >= FLEET_NAME_MAX || bl >= FLEET_NAME_MAX) {
+                    if (err && errcap) snprintf(err, errcap, "coins.json malformed pair");
+                    bad = true; break;
+                }
+                bool fa = false, fb = false;
+                for (uint32_t k = 0; k < tbl->coin_count; ++k) {
+                    if (strlen(tbl->coins[k].id) == al &&
+                        memcmp(tbl->coins[k].id, a, al) == 0) fa = true;
+                    if (strlen(tbl->coins[k].id) == bl &&
+                        memcmp(tbl->coins[k].id, b, bl) == 0) fb = true;
+                }
+                if (!fa || !fb) {
+                    if (err && errcap) snprintf(err, errcap, "coins.json pair references unknown coin");
+                    bad = true; break;
+                }
+                memcpy(tbl->pairs[tbl->pair_count][0], a, al);
+                tbl->pairs[tbl->pair_count][0][al] = '\0';
+                memcpy(tbl->pairs[tbl->pair_count][1], b, bl);
+                tbl->pairs[tbl->pair_count][1][bl] = '\0';
+                tbl->pair_count++;
+            }
+            if (bad) break;
+        }
+        tbl->active = true;
+        ok = true;
+    } while (0);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static void content_clear_override(void)
+{
+    free(H.override_ui);
+    H.override_ui = NULL;
+    H.override_ui_len = 0;
+    H.override_active = false;
+    memset(&H.override_meta, 0, sizeof H.override_meta);
+    memset(&H.coins_override, 0, sizeof H.coins_override);
+}
+
+static const unsigned char *active_ui_data(size_t *len)
+{
+    if (H.override_active && H.override_ui) {
+        *len = H.override_ui_len;
+        return H.override_ui;
+    }
+    *len = sizeof fleet_web_ui;
+    return fleet_web_ui;
+}
+
+static const char *active_content_version(void)
+{
+    if (H.override_active && H.override_meta.content_version[0])
+        return H.override_meta.content_version;
+    return fleet_builtin_content_version;
+}
+
+static const char *active_content_sha(void)
+{
+    if (H.override_active && H.override_meta.ui_sha256[0])
+        return H.override_meta.ui_sha256;
+    return H.builtin_ui_sha;
+}
+
+static void content_load_override(void)
+{
+    if (!H.cfg.content_dir[0] || H.cfg.builtin_ui) return;
+    char meta_path[512], ui_path[512], coins_path[512], err[192];
+    snprintf(meta_path, sizeof meta_path, "%s/%s", H.cfg.content_dir,
+             CONTENT_OVERRIDE_META);
+    unsigned char *meta_buf = NULL;
+    size_t meta_len = 0;
+    if (content_read_file(meta_path, &meta_buf, &meta_len,
+                          CONTENT_META_MAX_BYTES, err, sizeof err) != 0) {
+        if (errno != ENOENT)
+            fprintf(stderr, "[FLEET] content override ignored: %s\n", err);
+        return;
+    }
+    content_manifest_t meta;
+    if (!content_parse_manifest((const char *)meta_buf, meta_len, &meta,
+                                err, sizeof err)) {
+        fprintf(stderr, "[FLEET] content override meta invalid: %s\n", err);
+        free(meta_buf);
+        return;
+    }
+    free(meta_buf);
+    if (meta.requires_backend) {
+        fprintf(stderr, "[FLEET] content override ignored: metadata requires "
+                "new backend%s%s\n", meta.backend_reason[0] ? ": " : "",
+                meta.backend_reason);
+        return;
+    }
+    if (!version_at_least(FL_HUB_VERSION, meta.min_hub_version)) {
+        fprintf(stderr, "[FLEET] content override ignored: requires hub %s "
+                "(running %s)\n", meta.min_hub_version, FL_HUB_VERSION);
+        return;
+    }
+    snprintf(ui_path, sizeof ui_path, "%s/%s", H.cfg.content_dir,
+             CONTENT_OVERRIDE_UI);
+    unsigned char *ui_buf = NULL;
+    size_t ui_len = 0;
+    if (content_read_file(ui_path, &ui_buf, &ui_len, CONTENT_MAX_BYTES,
+                          err, sizeof err) != 0) {
+        fprintf(stderr, "[FLEET] content override UI unreadable: %s\n", err);
+        return;
+    }
+    if (ui_len < 2 || ui_buf[0] != 0x1f || ui_buf[1] != 0x8b) {
+        fprintf(stderr, "[FLEET] content override UI is not gzip data\n");
+        free(ui_buf);
+        return;
+    }
+    char sha[65];
+    if (!sha256_buf_hex(ui_buf, ui_len, sha) ||
+        !hex64_equal(sha, meta.ui_sha256)) {
+        fprintf(stderr, "[FLEET] content override UI checksum mismatch\n");
+        free(ui_buf);
+        return;
+    }
+    hub_coin_table_t coins;
+    memset(&coins, 0, sizeof coins);
+    bool have_coins = meta.coins_sha256[0] != '\0';
+    if (have_coins) {
+        if (!meta.coins_url[0]) {
+            fprintf(stderr, "[FLEET] content override meta missing coins_url\n");
+            free(ui_buf);
+            return;
+        }
+        snprintf(coins_path, sizeof coins_path, "%s/%s", H.cfg.content_dir,
+                 CONTENT_OVERRIDE_COINS);
+        unsigned char *cbuf = NULL;
+        size_t clen = 0;
+        if (content_read_file(coins_path, &cbuf, &clen,
+                              CONTENT_COINS_MAX_BYTES, err, sizeof err) != 0) {
+            fprintf(stderr, "[FLEET] content override coins unreadable: %s\n", err);
+            free(ui_buf);
+            return;
+        }
+        if (!sha256_buf_hex(cbuf, clen, sha) ||
+            !hex64_equal(sha, meta.coins_sha256)) {
+            fprintf(stderr, "[FLEET] content override coins checksum mismatch\n");
+            free(cbuf);
+            free(ui_buf);
+            return;
+        }
+        if (!content_parse_coins(cbuf, clen, &coins, err, sizeof err)) {
+            fprintf(stderr, "[FLEET] content override coins invalid: %s\n", err);
+            free(cbuf);
+            free(ui_buf);
+            return;
+        }
+        free(cbuf);
+    }
+    content_clear_override();
+    H.override_ui = ui_buf;
+    H.override_ui_len = ui_len;
+    H.override_meta = meta;
+    H.override_meta.present = true;
+    if (have_coins) H.coins_override = coins;
+    H.override_active = true;
+    printf("[FLEET] content override loaded: v%s (ui %zu bytes%s)\n",
+           H.override_meta.content_version, H.override_ui_len,
+           have_coins ? ", dynamic coin table" : "");
+    fflush(stdout);
+}
+
+/* ----------------------------------------------- content HTTPS client */
+
+typedef struct {
+    unsigned char *p;
+    size_t len;
+    size_t cap;
+} cbuf_t;
+
+static bool cbuf_append(cbuf_t *b, const void *data, size_t len)
+{
+    if (len == 0) return true;
+    if (b->len + len + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 4096;
+        while (nc < b->len + len + 1) {
+            if (nc > (1u << 22)) return false;
+            nc *= 2;
+        }
+        unsigned char *np = realloc(b->p, nc);
+        if (!np) return false;
+        b->p = np;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->len, data, len);
+    b->len += len;
+    b->p[b->len] = '\0';
+    return true;
+}
+
+static bool url_parse(const char *url, bool *use_tls, char *host,
+                      size_t host_cap, char *port, size_t port_cap,
+                      char *path, size_t path_cap)
+{
+    if (!url) return false;
+    const char *p;
+    if (strncmp(url, "https://", 8) == 0) {
+        *use_tls = true;
+        p = url + 8;
+    } else if (strncmp(url, "http://", 7) == 0) {
+        *use_tls = false;
+        p = url + 7;
+    } else {
+        return false;
+    }
+    const char *slash = strchr(p, '/');
+    const char *q = strchr(p, '?');
+    const char *auth_end = p + strlen(p);
+    if (slash && slash < auth_end) auth_end = slash;
+    if (q && q < auth_end) auth_end = q;
+    if (auth_end == p) return false;
+
+    const char *hp = p;
+    size_t hlen = (size_t)(auth_end - p);
+    if (*p == '[') {
+        const char *rb = memchr(p, ']', hlen);
+        if (!rb) return false;
+        hp = p + 1;
+        hlen = (size_t)(rb - hp);
+        if (rb + 1 < auth_end) {
+            if (rb[1] != ':') return false;
+            size_t pl = (size_t)(auth_end - (rb + 2));
+            if (pl == 0 || pl >= port_cap) return false;
+            memcpy(port, rb + 2, pl);
+            port[pl] = '\0';
+        } else {
+            snprintf(port, port_cap, "%u", *use_tls ? 443u : 80u);
+        }
+    } else {
+        const char *colon = memchr(p, ':', hlen);
+        if (colon) {
+            size_t pl = (size_t)(auth_end - (colon + 1));
+            if (pl == 0 || pl >= port_cap) return false;
+            memcpy(port, colon + 1, pl);
+            port[pl] = '\0';
+            hlen = (size_t)(colon - p);
+        } else {
+            snprintf(port, port_cap, "%u", *use_tls ? 443u : 80u);
+        }
+    }
+    if (hlen == 0 || hlen >= host_cap) return false;
+    memcpy(host, hp, hlen);
+    host[hlen] = '\0';
+
+    if (slash) {
+        if (strlen(slash) >= path_cap) return false;
+        snprintf(path, path_cap, "%s", slash);
+    } else if (q) {
+        if (strlen(q) + 1 >= path_cap) return false;
+        snprintf(path, path_cap, "/%s", q);
+    } else {
+        if (path_cap < 2) return false;
+        snprintf(path, path_cap, "/");
+    }
+    return true;
+}
+
+static int sock_connect_timeout(const char *host, const char *port,
+                                int timeout_ms, char *err, size_t errcap)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int gr = getaddrinfo(host, port, &hints, &res);
+    if (gr != 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "resolve %.80s: %.60s", host, gai_strerror(gr));
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr > 0) {
+                int soerr = 0;
+                socklen_t sl = sizeof soerr;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 &&
+                    soerr == 0)
+                    rc = 0;
+                else
+                    errno = soerr ? soerr : ECONNREFUSED;
+            } else {
+                errno = pr == 0 ? ETIMEDOUT : errno;
+            }
+        }
+        if (rc == 0) {
+            if (fl >= 0) fcntl(fd, F_SETFL, fl);
+            struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0 && err && errcap)
+        snprintf(err, errcap, "connect %.80s:%.16s failed: %.60s", host, port,
+                 strerror(errno));
+    return fd;
+}
+
+static int tls_verify_pubkey_file(const char *path, EVP_PKEY **out,
+                                  char *err, size_t errcap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot read update pubkey: %s", strerror(errno));
+        return -1;
+    }
+    EVP_PKEY *pk = PEM_read_PUBKEY(f, NULL, NULL, NULL);
+    fclose(f);
+    if (!pk) {
+        if (err && errcap) snprintf(err, errcap, "invalid PEM public key");
+        return -1;
+    }
+    if (EVP_PKEY_base_id(pk) != EVP_PKEY_ED25519) {
+        EVP_PKEY_free(pk);
+        if (err && errcap) snprintf(err, errcap, "update pubkey is not Ed25519");
+        return -1;
+    }
+    *out = pk;
+    return 0;
+}
+
+static void content_canonical_manifest(const content_manifest_t *m,
+                                       char *buf, size_t cap, size_t *out_len)
+{
+    size_t off = 0;
+    #define CAP_APPEND(s) do { \
+        const char *_s = (s); size_t _l = strlen(_s); \
+        if (off + _l >= cap) { off = 0; return; } \
+        memcpy(buf + off, _s, _l); off += _l; buf[off] = '\0'; \
+    } while (0)
+    CAP_APPEND("hooxpu-content-v1\n");
+    CAP_APPEND(m->content_version); CAP_APPEND("\n");
+    CAP_APPEND(m->min_hub_version); CAP_APPEND("\n");
+    CAP_APPEND(m->requires_backend ? "1" : "0"); CAP_APPEND("\n");
+    CAP_APPEND(m->backend_reason); CAP_APPEND("\n");
+    CAP_APPEND(m->ui_url); CAP_APPEND("\n");
+    CAP_APPEND(m->ui_sha256); CAP_APPEND("\n");
+    CAP_APPEND(m->coins_url); CAP_APPEND("\n");
+    CAP_APPEND(m->coins_sha256); CAP_APPEND("\n");
+    CAP_APPEND(m->changelog);
+    #undef CAP_APPEND
+    *out_len = off;
+}
+
+static bool content_verify_manifest_sig(content_manifest_t *m,
+                                        char *err, size_t errcap)
+{
+    m->signature_verified = false;
+    if (!H.cfg.update_pubkey[0]) return true;
+    if (!m->sig[0] || strlen(m->sig) != 128) {
+        if (err && errcap) snprintf(err, errcap, "manifest missing Ed25519 signature");
+        return false;
+    }
+    EVP_PKEY *pk = NULL;
+    if (tls_verify_pubkey_file(H.cfg.update_pubkey, &pk, err, errcap) != 0)
+        return false;
+    unsigned char sig[64];
+    for (size_t i = 0; i < 64; ++i) {
+        int hi = hexval(m->sig[2 * i]);
+        int lo = hexval(m->sig[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            EVP_PKEY_free(pk);
+            if (err && errcap) snprintf(err, errcap, "manifest signature is not hex");
+            return false;
+        }
+        sig[i] = (unsigned char)((hi << 4) | lo);
+    }
+    char canon[4096];
+    size_t clen = 0;
+    content_canonical_manifest(m, canon, sizeof canon, &clen);
+    if (clen == 0) {
+        EVP_PKEY_free(pk);
+        if (err && errcap) snprintf(err, errcap, "manifest canonicalization overflow");
+        return false;
+    }
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    bool ok = md &&
+              EVP_DigestVerifyInit(md, NULL, NULL, NULL, pk) == 1 &&
+              EVP_DigestVerify(md, sig, sizeof sig,
+                               (const unsigned char *)canon, clen) == 1;
+    if (md) EVP_MD_CTX_free(md);
+    EVP_PKEY_free(pk);
+    if (!ok) {
+        if (err && errcap) snprintf(err, errcap, "manifest signature verification failed");
+        return false;
+    }
+    m->signature_verified = true;
+    return true;
+}
+
+static bool content_resolve_url(const char *base, const char *rel,
+                                char *out, size_t cap)
+{
+    if (strncmp(rel, "http://", 7) == 0 || strncmp(rel, "https://", 8) == 0) {
+        if (strlen(rel) >= cap) return false;
+        snprintf(out, cap, "%s", rel);
+        return true;
+    }
+    const char *scheme = strstr(base, "://");
+    if (!scheme) return false;
+    const char *auth = scheme + 3;
+    const char *auth_end = strchr(auth, '/');
+    if (!auth_end) auth_end = auth + strlen(auth);
+    if (rel[0] == '/') {
+        size_t pre = (size_t)(auth_end - base);
+        if (pre + strlen(rel) >= cap) return false;
+        memcpy(out, base, pre);
+        strcpy(out + pre, rel);
+        return true;
+    }
+    const char *last_slash = NULL;
+    for (const char *p = auth_end; *p; ++p)
+        if (*p == '/') last_slash = p;
+    if (!last_slash) last_slash = auth_end - 1;
+    size_t pre = (size_t)(last_slash - base + 1);
+    if (pre + strlen(rel) >= cap) return false;
+    memcpy(out, base, pre);
+    strcpy(out + pre, rel);
+    return true;
+}
+
+static int content_http_get(const char *url, const char *ca_file,
+                            unsigned char **out, size_t *out_len,
+                            size_t max_body, int *http_status,
+                            char *err, size_t errcap)
+{
+    *out = NULL;
+    *out_len = 0;
+    if (http_status) *http_status = 0;
+    bool use_tls = false;
+    char host[256], port[16], path[1024];
+    if (!url_parse(url, &use_tls, host, sizeof host, port, sizeof port,
+                   path, sizeof path)) {
+        if (err && errcap) snprintf(err, errcap, "invalid URL");
+        return -1;
+    }
+    int fd = sock_connect_timeout(host, port, 5000, err, errcap);
+    if (fd < 0) return -1;
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    if (use_tls) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            if (err && errcap) snprintf(err, errcap, "TLS client init failed");
+            close(fd);
+            return -1;
+        }
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            if (err && errcap) snprintf(err, errcap, "TLS CA paths unavailable");
+            SSL_CTX_free(ctx); close(fd); return -1;
+        }
+        if (ca_file && ca_file[0] &&
+            SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
+            if (err && errcap) snprintf(err, errcap, "cannot load update CA file");
+            SSL_CTX_free(ctx); close(fd); return -1;
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        ssl = SSL_new(ctx);
+        if (!ssl) {
+            if (err && errcap) snprintf(err, errcap, "TLS session init failed");
+            SSL_CTX_free(ctx); close(fd); return -1;
+        }
+        SSL_set_fd(ssl, fd);
+        struct in_addr in4;
+        struct in6_addr in6;
+        bool is_ip = inet_pton(AF_INET, host, &in4) == 1 ||
+                     inet_pton(AF_INET6, host, &in6) == 1;
+        if (!is_ip) {
+            SSL_set_tlsext_host_name(ssl, host);
+            SSL_set1_host(ssl, host);
+        } else {
+            X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
+        }
+        if (SSL_connect(ssl) != 1) {
+            unsigned long e = ERR_get_error();
+            char ebuf[120] = "handshake failed";
+            if (e) ERR_error_string_n(e, ebuf, sizeof ebuf);
+            if (err && errcap) snprintf(err, errcap, "TLS %s", ebuf);
+            SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
+            return -1;
+        }
+    }
+    char req[2048];
+    int rlen = snprintf(req, sizeof req,
+        "GET %s HTTP/1.1\r\nHost: %s%s%s\r\nUser-Agent: hooxpu-hub/%s\r\n"
+        "Accept: application/json, application/octet-stream\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        path, host,
+        (use_tls && strcmp(port, "443") != 0) ||
+            (!use_tls && strcmp(port, "80") != 0) ? ":" : "",
+        (use_tls && strcmp(port, "443") != 0) ||
+            (!use_tls && strcmp(port, "80") != 0) ? port : "",
+        FL_HUB_VERSION);
+    if (rlen < 0 || (size_t)rlen >= sizeof req) {
+        if (err && errcap) snprintf(err, errcap, "HTTP request too long");
+        if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+        close(fd);
+        return -1;
+    }
+    size_t sent = 0;
+    while (sent < (size_t)rlen) {
+        ssize_t w = ssl ? SSL_write(ssl, req + sent, rlen - (int)sent)
+                        : send(fd, req + sent, (size_t)rlen - sent,
+                               MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (err && errcap) snprintf(err, errcap, "HTTP send failed");
+            if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)w;
+    }
+    cbuf_t raw = {0};
+    size_t total_cap = max_body + 65536u + 4096u;
+    for (;;) {
+        unsigned char tmp[4096];
+        ssize_t r = ssl ? SSL_read(ssl, tmp, sizeof tmp)
+                        : recv(fd, tmp, sizeof tmp, 0);
+        if (r > 0) {
+            if (raw.len + (size_t)r > total_cap) {
+                if (err && errcap) snprintf(err, errcap, "HTTP response too large");
+                free(raw.p);
+                if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+                close(fd);
+                return -1;
+            }
+            if (!cbuf_append(&raw, tmp, (size_t)r)) {
+                if (err && errcap) snprintf(err, errcap, "out of memory");
+                free(raw.p);
+                if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+                close(fd);
+                return -1;
+            }
+        } else if (r == 0) {
+            break;
+        } else {
+            int se = ssl ? SSL_get_error(ssl, (int)r) : 0;
+            if (ssl && (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE))
+                continue;
+            if (!ssl && errno == EINTR) continue;
+            if (err && errcap) snprintf(err, errcap, "HTTP recv failed");
+            free(raw.p);
+            if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+            close(fd);
+            return -1;
+        }
+    }
+    if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
+    close(fd);
+
+    size_t hdr_end = NOT_FOUND;
+    for (size_t i = 0; i + 4 <= raw.len; ++i) {
+        if (raw.p[i] == '\r' && raw.p[i + 1] == '\n' &&
+            raw.p[i + 2] == '\r' && raw.p[i + 3] == '\n') {
+            hdr_end = i;
+            break;
+        }
+    }
+    if (hdr_end == NOT_FOUND) {
+        if (err && errcap) snprintf(err, errcap, "HTTP response has no headers");
+        free(raw.p);
+        return -1;
+    }
+    int status = 0;
+    if (sscanf((const char *)raw.p, "HTTP/%*d.%*d %d", &status) != 1) {
+        if (err && errcap) snprintf(err, errcap, "HTTP status line invalid");
+        free(raw.p);
+        return -1;
+    }
+    if (http_status) *http_status = status;
+    bool chunked = false;
+    long content_length = -1;
+    size_t pos = 0;
+    while (pos < hdr_end) {
+        size_t nl = pos;
+        while (nl + 1 < hdr_end && !(raw.p[nl] == '\r' && raw.p[nl + 1] == '\n'))
+            nl++;
+        size_t ll = nl - pos;
+        if (ll >= 18 &&
+            strncasecmp((const char *)raw.p + pos,
+                        "transfer-encoding:", 18) == 0) {
+            const char *hv = (const char *)raw.p + pos + 18;
+            size_t hvl = ll - 18;
+            for (size_t k = 0; k + 7 <= hvl; ++k) {
+                if (strncasecmp(hv + k, "chunked", 7) == 0) {
+                    chunked = true;
+                    break;
+                }
+            }
+        } else if (ll >= 15 &&
+                   strncasecmp((const char *)raw.p + pos,
+                               "content-length:", 15) == 0) {
+            const char *v = (const char *)raw.p + pos + 15;
+            while (*v == ' ' || *v == '\t') v++;
+            content_length = strtol(v, NULL, 10);
+        }
+        pos = nl + 2;
+    }
+    const unsigned char *body = raw.p + hdr_end + 4;
+    size_t body_len = raw.len - (hdr_end + 4);
+    unsigned char *decoded = NULL;
+    if (chunked) {
+        cbuf_t outb = {0};
+        size_t p = 0;
+        bool ok = false;
+        while (p < body_len) {
+            size_t eol = p;
+            while (eol + 1 < body_len &&
+                   !(body[eol] == '\r' && body[eol + 1] == '\n'))
+                eol++;
+            if (eol + 1 >= body_len) break;
+            char hexbuf[32];
+            size_t hl = eol - p;
+            if (hl == 0 || hl >= sizeof hexbuf) break;
+            memcpy(hexbuf, body + p, hl);
+            hexbuf[hl] = '\0';
+            char *semi = strchr(hexbuf, ';');
+            if (semi) *semi = '\0';
+            char *endp = NULL;
+            unsigned long csz = strtoul(hexbuf, &endp, 16);
+            if (!endp || *endp != '\0') break;
+            p = eol + 2;
+            if (csz == 0) { ok = true; break; }
+            if (p + csz + 2 > body_len) break;
+            if (outb.len + csz > max_body) break;
+            if (!cbuf_append(&outb, body + p, csz)) break;
+            p += csz;
+            if (body[p] != '\r' || body[p + 1] != '\n') break;
+            p += 2;
+        }
+        if (!ok) {
+            if (err && errcap) snprintf(err, errcap, "HTTP chunked decode failed");
+            free(outb.p);
+            free(raw.p);
+            return -1;
+        }
+        decoded = outb.p;
+        body_len = outb.len;
+        raw.p = NULL; /* outb owns */
+    } else {
+        if (content_length >= 0 && (size_t)content_length < body_len)
+            body_len = (size_t)content_length;
+        if (body_len > max_body) {
+            if (err && errcap) snprintf(err, errcap, "HTTP body too large");
+            free(raw.p);
+            return -1;
+        }
+        decoded = malloc(body_len + 1);
+        if (!decoded) {
+            if (err && errcap) snprintf(err, errcap, "out of memory");
+            free(raw.p);
+            return -1;
+        }
+        if (body_len) memcpy(decoded, body, body_len);
+        decoded[body_len] = '\0';
+    }
+    free(raw.p);
+    *out = decoded;
+    *out_len = body_len;
+    return 0;
+}
+
+static bool content_fetch_manifest(content_manifest_t *out,
+                                   char *err, size_t errcap)
+{
+    if (H.cfg.no_update_check) {
+        if (err && errcap) snprintf(err, errcap, "update_check_disabled");
+        return false;
+    }
+    const char *url = H.cfg.update_url[0] ? H.cfg.update_url
+                                          : FLEET_DEFAULT_UPDATE_URL;
+    unsigned char *buf = NULL;
+    size_t len = 0;
+    int status = 0;
+    if (content_http_get(url, H.cfg.update_ca_file, &buf, &len,
+                         CONTENT_META_MAX_BYTES, &status, err, errcap) != 0)
+        return false;
+    if (status != 200) {
+        if (err && errcap) snprintf(err, errcap, "manifest HTTP %d", status);
+        free(buf);
+        return false;
+    }
+    content_manifest_t m;
+    if (!content_parse_manifest((const char *)buf, len, &m, err, errcap)) {
+        free(buf);
+        return false;
+    }
+    free(buf);
+    if (!content_verify_manifest_sig(&m, err, errcap)) return false;
+    char resolved[512];
+    if (!content_resolve_url(url, m.ui_url, resolved, sizeof resolved)) {
+        if (err && errcap) snprintf(err, errcap, "cannot resolve ui_url");
+        return false;
+    }
+    snprintf(m.ui_url, sizeof m.ui_url, "%s", resolved);
+    if (m.coins_url[0]) {
+        if (!content_resolve_url(url, m.coins_url, resolved, sizeof resolved)) {
+            if (err && errcap) snprintf(err, errcap, "cannot resolve coins_url");
+            return false;
+        }
+        snprintf(m.coins_url, sizeof m.coins_url, "%s", resolved);
+    }
+    m.present = true;
+    *out = m;
+    return true;
+}
+
+static bool content_download_verified(const char *url, const char *ca_file,
+                                      const char *expected_sha, size_t max,
+                                      unsigned char **out, size_t *out_len,
+                                      char *err, size_t errcap)
+{
+    int status = 0;
+    if (content_http_get(url, ca_file, out, out_len, max, &status,
+                         err, errcap) != 0)
+        return false;
+    if (status != 200) {
+        if (err && errcap) snprintf(err, errcap, "download HTTP %d", status);
+        free(*out);
+        *out = NULL; *out_len = 0;
+        return false;
+    }
+    char sha[65];
+    if (!sha256_buf_hex(*out, *out_len, sha) ||
+        !hex64_equal(sha, expected_sha)) {
+        if (err && errcap) snprintf(err, errcap, "checksum_mismatch");
+        free(*out);
+        *out = NULL; *out_len = 0;
+        return false;
+    }
+    return true;
+}
+
+static char *content_meta_json(const content_manifest_t *m, size_t *out_len)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool ok = yyjson_mut_obj_add_uint(doc, root, "manifest_version", 1) &&
+        yyjson_mut_obj_add_strn(doc, root, "content_version",
+                                m->content_version, strlen(m->content_version)) &&
+        yyjson_mut_obj_add_strn(doc, root, "min_hub_version",
+                                m->min_hub_version, strlen(m->min_hub_version)) &&
+        yyjson_mut_obj_add_bool(doc, root, "requires_backend",
+                                m->requires_backend) &&
+        yyjson_mut_obj_add_strn(doc, root, "backend_reason",
+                                m->backend_reason, strlen(m->backend_reason)) &&
+        yyjson_mut_obj_add_strn(doc, root, "ui_url", m->ui_url,
+                                strlen(m->ui_url)) &&
+        yyjson_mut_obj_add_strn(doc, root, "ui_sha256", m->ui_sha256,
+                                strlen(m->ui_sha256)) &&
+        yyjson_mut_obj_add_strn(doc, root, "coins_url", m->coins_url,
+                                strlen(m->coins_url)) &&
+        yyjson_mut_obj_add_strn(doc, root, "coins_sha256", m->coins_sha256,
+                                strlen(m->coins_sha256)) &&
+        yyjson_mut_obj_add_strn(doc, root, "changelog", m->changelog,
+                                strlen(m->changelog));
+    if (ok && m->sig[0])
+        ok = yyjson_mut_obj_add_strn(doc, root, "sig", m->sig, strlen(m->sig));
+    char *res = NULL;
+    if (ok) {
+        size_t len = 0;
+        res = yyjson_mut_write(doc, 0, &len);
+        if (res && out_len) *out_len = len;
+    }
+    yyjson_mut_doc_free(doc);
+    return res;
+}
 
 /* ------------------------------------------------------------- utilities */
 
@@ -510,6 +1784,7 @@ static const char *http_reason(int code)
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
     default:  return "OK";
     }
 }
@@ -2712,6 +3987,11 @@ static void h_fleet(conn_t *c)
     yyjson_mut_obj_add_bool(doc, root, "bulk_flights", H.cfg.standalone);
     yyjson_mut_obj_add_strn(doc, root, "hub_ver", FL_HUB_VERSION,
                             strlen(FL_HUB_VERSION));
+    yyjson_mut_obj_add_strn(doc, root, "content_version",
+                            active_content_version(),
+                            strlen(active_content_version()));
+    if (H.override_active)
+        yyjson_mut_obj_add_bool(doc, root, "content_override", true);
     yyjson_mut_obj_add_uint(doc, root, "now_ms", H.now_ms);
     yyjson_mut_obj_add_uint(doc, root, "stale_ms", H.stale_ms);
     yyjson_mut_obj_add_uint(doc, root, "offline_ms", H.offline_ms);
@@ -3135,6 +4415,419 @@ static void h_admin_password(conn_t *c, const char *body, size_t blen)
     respond(c, 200, CT_JSON, ok_body, sizeof ok_body - 1, extra);
 }
 
+/* ------------------------------------- /api/v1/content-update (Phase 3) */
+
+static bool content_pending_available(void)
+{
+    if (!H.pending_valid) return false;
+    if (strcmp(H.pending.content_version, active_content_version()) != 0)
+        return true;
+    if (!hex64_equal(H.pending.ui_sha256, active_content_sha())) return true;
+    return false;
+}
+
+static bool content_pending_compatible(void)
+{
+    if (!H.pending_valid) return false;
+    if (H.pending.requires_backend) return false;
+    return version_at_least(FL_HUB_VERSION, H.pending.min_hub_version);
+}
+
+static void content_status_fill(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                bool with_ok)
+{
+    if (with_ok)
+        yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_strn(doc, root, "content_version",
+                            active_content_version(),
+                            strlen(active_content_version()));
+    yyjson_mut_obj_add_strn(doc, root, "current_sha256",
+                            active_content_sha(), strlen(active_content_sha()));
+    yyjson_mut_obj_add_strn(doc, root, "hub_ver", FL_HUB_VERSION,
+                            strlen(FL_HUB_VERSION));
+    yyjson_mut_obj_add_bool(doc, root, "override_active", H.override_active);
+    yyjson_mut_obj_add_bool(doc, root, "builtin_ui", H.cfg.builtin_ui);
+    yyjson_mut_obj_add_bool(doc, root, "updates_disabled",
+                            H.cfg.no_update_check);
+    yyjson_mut_obj_add_bool(doc, root, "checked", H.update_checked);
+    yyjson_mut_obj_add_bool(doc, root, "update_available",
+                            content_pending_available());
+    yyjson_mut_obj_add_strn(doc, root, "last_check_error",
+                            H.last_update_error, strlen(H.last_update_error));
+    if (H.pending_valid) {
+        yyjson_mut_obj_add_strn(doc, root, "available_version",
+                                H.pending.content_version,
+                                strlen(H.pending.content_version));
+        yyjson_mut_obj_add_strn(doc, root, "changelog", H.pending.changelog,
+                                strlen(H.pending.changelog));
+        yyjson_mut_obj_add_bool(doc, root, "requires_backend",
+                                H.pending.requires_backend);
+        yyjson_mut_obj_add_strn(doc, root, "backend_reason",
+                                H.pending.backend_reason,
+                                strlen(H.pending.backend_reason));
+        yyjson_mut_obj_add_strn(doc, root, "sha256", H.pending.ui_sha256,
+                                strlen(H.pending.ui_sha256));
+        yyjson_mut_obj_add_strn(doc, root, "min_hub_version",
+                                H.pending.min_hub_version,
+                                strlen(H.pending.min_hub_version));
+        yyjson_mut_obj_add_bool(doc, root, "compatible",
+                                content_pending_compatible());
+        yyjson_mut_val *pm = yyjson_mut_obj_add_obj(doc, root,
+                                                    "pending_manifest");
+        if (pm) {
+            yyjson_mut_obj_add_strn(doc, pm, "content_version",
+                                    H.pending.content_version,
+                                    strlen(H.pending.content_version));
+            yyjson_mut_obj_add_strn(doc, pm, "min_hub_version",
+                                    H.pending.min_hub_version,
+                                    strlen(H.pending.min_hub_version));
+            yyjson_mut_obj_add_bool(doc, pm, "requires_backend",
+                                    H.pending.requires_backend);
+            yyjson_mut_obj_add_strn(doc, pm, "backend_reason",
+                                    H.pending.backend_reason,
+                                    strlen(H.pending.backend_reason));
+            yyjson_mut_obj_add_strn(doc, pm, "ui_url", H.pending.ui_url,
+                                    strlen(H.pending.ui_url));
+            yyjson_mut_obj_add_strn(doc, pm, "ui_sha256",
+                                    H.pending.ui_sha256,
+                                    strlen(H.pending.ui_sha256));
+            yyjson_mut_obj_add_strn(doc, pm, "coins_url", H.pending.coins_url,
+                                    strlen(H.pending.coins_url));
+            yyjson_mut_obj_add_strn(doc, pm, "coins_sha256",
+                                    H.pending.coins_sha256,
+                                    strlen(H.pending.coins_sha256));
+            yyjson_mut_obj_add_strn(doc, pm, "changelog",
+                                    H.pending.changelog,
+                                    strlen(H.pending.changelog));
+            if (H.pending.sig[0])
+                yyjson_mut_obj_add_bool(doc, pm, "signature_verified",
+                                        H.pending.signature_verified);
+            yyjson_mut_obj_add_bool(doc, pm, "compatible",
+                                    content_pending_compatible());
+        }
+    } else {
+        yyjson_mut_obj_add_null(doc, root, "pending_manifest");
+    }
+}
+
+static void content_status_respond(conn_t *c, int code, bool with_ok)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    content_status_fill(doc, root, with_ok);
+    size_t len = 0;
+    char *js = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!js) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, code, CT_JSON, js, len, NULL);
+    free(js);
+}
+
+static void content_error_detail(conn_t *c, int code, const char *error,
+                                 const char *key, const char *val,
+                                 const char *detail)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_strn(doc, root, "error", error, strlen(error));
+    if (key && val)
+        yyjson_mut_obj_add_strn(doc, root, key, val, strlen(val));
+    if (detail)
+        yyjson_mut_obj_add_strn(doc, root, "detail", detail, strlen(detail));
+    size_t len = 0;
+    char *js = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!js) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, code, CT_JSON, js, len, NULL);
+    free(js);
+}
+
+static bool content_require_admin(conn_t *c)
+{
+    if (!auth_web(c)) {
+        respond(c, 401, CT_JSON, ERR401, strlen(ERR401), NULL);
+        return false;
+    }
+    if (!auth_admin_touch(c)) {
+        respond(c, 403, CT_JSON, ERR_ADMIN_LOCKED, strlen(ERR_ADMIN_LOCKED),
+                NULL);
+        return false;
+    }
+    return true;
+}
+
+static void h_content_update_get(conn_t *c)
+{
+    if (!content_require_admin(c)) return;
+    content_status_respond(c, 200, false);
+}
+
+static void h_content_update_check(conn_t *c)
+{
+    if (!content_require_admin(c)) return;
+    if (H.cfg.no_update_check) {
+        static const char e[] = "{\"error\":\"update_check_disabled\"}";
+        respond(c, 403, CT_JSON, e, sizeof e - 1, NULL);
+        return;
+    }
+    content_manifest_t m;
+    char err[192] = "";
+    bool ok = content_fetch_manifest(&m, err, sizeof err);
+    H.update_checked = true;
+    H.last_update_check_ms = H.now_ms;
+    if (ok) {
+        H.pending = m;
+        H.pending_valid = true;
+        H.last_update_error[0] = '\0';
+    } else {
+        H.pending_valid = false;
+        memset(&H.pending, 0, sizeof H.pending);
+        snprintf(H.last_update_error, sizeof H.last_update_error, "%s", err);
+    }
+    content_status_respond(c, ok ? 200 : 502, ok);
+}
+
+static void h_content_update_apply(conn_t *c)
+{
+    if (!content_require_admin(c)) return;
+    if (H.cfg.no_update_check) {
+        static const char e[] = "{\"error\":\"update_check_disabled\"}";
+        respond(c, 403, CT_JSON, e, sizeof e - 1, NULL);
+        return;
+    }
+    if (H.cfg.builtin_ui) {
+        static const char e[] = "{\"error\":\"builtin_ui_forced\"}";
+        respond(c, 409, CT_JSON, e, sizeof e - 1, NULL);
+        return;
+    }
+    if (!H.cfg.content_dir[0]) {
+        static const char e[] = "{\"error\":\"content_dir_not_configured\"}";
+        respond(c, 409, CT_JSON, e, sizeof e - 1, NULL);
+        return;
+    }
+    content_manifest_t m;
+    char err[192] = "";
+    bool ok = content_fetch_manifest(&m, err, sizeof err);
+    H.update_checked = true;
+    H.last_update_check_ms = H.now_ms;
+    if (!ok) {
+        H.pending_valid = false;
+        memset(&H.pending, 0, sizeof H.pending);
+        snprintf(H.last_update_error, sizeof H.last_update_error, "%s", err);
+        content_error_detail(c, 502, "manifest_fetch_failed", NULL, NULL, err);
+        return;
+    }
+    H.pending = m;
+    H.pending_valid = true;
+    H.last_update_error[0] = '\0';
+
+    if (m.requires_backend) {
+        content_error_detail(c, 409, "backend_update_required",
+                             "backend_reason", m.backend_reason,
+                             "Binary/backend update required");
+        return;
+    }
+    if (!version_at_least(FL_HUB_VERSION, m.min_hub_version)) {
+        content_error_detail(c, 409, "hub_version_too_old",
+                             "min_hub_version", m.min_hub_version,
+                             "Fleet Hub binary upgrade required");
+        return;
+    }
+
+    unsigned char *ui = NULL;
+    size_t uilen = 0;
+    if (!content_download_verified(m.ui_url, H.cfg.update_ca_file,
+                                   m.ui_sha256, CONTENT_MAX_BYTES,
+                                   &ui, &uilen, err, sizeof err)) {
+        int code = strcmp(err, "checksum_mismatch") == 0 ? 400 : 502;
+        const char *ecode = code == 400 ? "checksum_mismatch"
+                                        : "ui_fetch_failed";
+        content_error_detail(c, code, ecode, NULL, NULL, err);
+        return;
+    }
+    if (uilen < 2 || ui[0] != 0x1f || ui[1] != 0x8b) {
+        free(ui);
+        content_error_detail(c, 400, "invalid_ui_payload", NULL, NULL,
+                             "UI bundle is not gzip data");
+        return;
+    }
+
+    hub_coin_table_t coins;
+    memset(&coins, 0, sizeof coins);
+    unsigned char *cbuf = NULL;
+    size_t clen = 0;
+    bool have_coins = m.coins_url[0] != '\0';
+    if (have_coins) {
+        if (!content_download_verified(m.coins_url, H.cfg.update_ca_file,
+                                       m.coins_sha256,
+                                       CONTENT_COINS_MAX_BYTES,
+                                       &cbuf, &clen, err, sizeof err)) {
+            int code = strcmp(err, "checksum_mismatch") == 0 ? 400 : 502;
+            const char *ecode = code == 400 ? "checksum_mismatch"
+                                            : "coins_fetch_failed";
+            free(ui);
+            content_error_detail(c, code, ecode, NULL, NULL, err);
+            return;
+        }
+        if (!content_parse_coins(cbuf, clen, &coins, err, sizeof err)) {
+            free(cbuf);
+            free(ui);
+            content_error_detail(c, 400, "invalid_coins_payload", NULL, NULL,
+                                 err);
+            return;
+        }
+    }
+
+    if (mkdir(H.cfg.content_dir, 0755) != 0 && errno != EEXIST) {
+        free(cbuf);
+        free(ui);
+        snprintf(err, sizeof err, "mkdir %.80s: %.60s", H.cfg.content_dir,
+                 strerror(errno));
+        content_error_detail(c, 500, "content_write_failed", NULL, NULL, err);
+        return;
+    }
+    char ui_path[560], coins_path[560], meta_path[560];
+    snprintf(ui_path, sizeof ui_path, "%s/%s", H.cfg.content_dir,
+             CONTENT_OVERRIDE_UI);
+    snprintf(coins_path, sizeof coins_path, "%s/%s", H.cfg.content_dir,
+             CONTENT_OVERRIDE_COINS);
+    snprintf(meta_path, sizeof meta_path, "%s/%s", H.cfg.content_dir,
+             CONTENT_OVERRIDE_META);
+    if (!content_write_atomic(ui_path, ui, uilen, err, sizeof err)) {
+        free(cbuf);
+        free(ui);
+        content_error_detail(c, 500, "content_write_failed", NULL, NULL, err);
+        return;
+    }
+    if (have_coins) {
+        if (!content_write_atomic(coins_path, cbuf, clen, err, sizeof err)) {
+            free(cbuf);
+            free(ui);
+            content_error_detail(c, 500, "content_write_failed", NULL, NULL,
+                                 err);
+            return;
+        }
+    } else {
+        if (unlink(coins_path) != 0 && errno != ENOENT)
+            fprintf(stderr, "[FLEET] content apply: cannot remove stale %s\n",
+                    coins_path);
+    }
+    size_t mlen = 0;
+    char *meta_js = content_meta_json(&m, &mlen);
+    if (!meta_js) {
+        free(cbuf);
+        free(ui);
+        content_error_detail(c, 500, "content_write_failed", NULL, NULL,
+                             "cannot serialize content metadata");
+        return;
+    }
+    if (!content_write_atomic(meta_path, (const unsigned char *)meta_js,
+                              mlen, err, sizeof err)) {
+        free(meta_js);
+        free(cbuf);
+        free(ui);
+        content_error_detail(c, 500, "content_write_failed", NULL, NULL, err);
+        return;
+    }
+    free(meta_js);
+    free(cbuf);
+
+    content_clear_override();
+    H.override_ui = ui;
+    H.override_ui_len = uilen;
+    H.override_meta = m;
+    H.override_meta.present = true;
+    if (have_coins) H.coins_override = coins;
+    H.override_active = true;
+    printf("[FLEET] content applied: v%s (ui %zu bytes%s)\n",
+           H.override_meta.content_version, H.override_ui_len,
+           have_coins ? ", dynamic coin table" : "");
+    fflush(stdout);
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_bool(doc, root, "override_active", true);
+    yyjson_mut_obj_add_strn(doc, root, "content_version",
+                            H.override_meta.content_version,
+                            strlen(H.override_meta.content_version));
+    size_t len = 0;
+    char *js = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!js) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 200, CT_JSON, js, len, NULL);
+    free(js);
+}
+
+static void h_content_update_revert(conn_t *c)
+{
+    if (!content_require_admin(c)) return;
+    if (H.cfg.content_dir[0]) {
+        char path[560];
+        snprintf(path, sizeof path, "%s/%s", H.cfg.content_dir,
+                 CONTENT_OVERRIDE_META);
+        if (unlink(path) != 0 && errno != ENOENT)
+            fprintf(stderr, "[FLEET] revert: cannot remove %s: %s\n", path,
+                    strerror(errno));
+        snprintf(path, sizeof path, "%s/%s", H.cfg.content_dir,
+                 CONTENT_OVERRIDE_UI);
+        if (unlink(path) != 0 && errno != ENOENT)
+            fprintf(stderr, "[FLEET] revert: cannot remove %s: %s\n", path,
+                    strerror(errno));
+        snprintf(path, sizeof path, "%s/%s", H.cfg.content_dir,
+                 CONTENT_OVERRIDE_COINS);
+        if (unlink(path) != 0 && errno != ENOENT)
+            fprintf(stderr, "[FLEET] revert: cannot remove %s: %s\n", path,
+                    strerror(errno));
+    }
+    content_clear_override();
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_bool(doc, root, "override_active", false);
+    yyjson_mut_obj_add_strn(doc, root, "content_version",
+                            fleet_builtin_content_version,
+                            strlen(fleet_builtin_content_version));
+    size_t len = 0;
+    char *js = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!js) {
+        respond(c, 500, CT_JSON, ERR500, strlen(ERR500), NULL);
+        return;
+    }
+    respond(c, 200, CT_JSON, js, len, NULL);
+    free(js);
+}
+
 static void h_events(conn_t *c)
 {
     if (!auth_web(c)) {
@@ -3541,8 +5234,10 @@ static void handle_request(conn_t *c)
         return;
     }
     if (c->method == M_GET && strcmp(p, "/") == 0) {
-        respond(c, 200, CT_HTML, (const char *)fleet_web_ui,
-                sizeof fleet_web_ui, "Content-Encoding: gzip\r\nCache-Control: no-store\r\n");
+        size_t uilen = 0;
+        const unsigned char *ui = active_ui_data(&uilen);
+        respond(c, 200, CT_HTML, (const char *)ui, uilen,
+                "Content-Encoding: gzip\r\nCache-Control: no-store\r\n");
         return;
     }
     if (c->method == M_GET && strcmp(p, "/api/v1/fleet") == 0) {
@@ -3563,7 +5258,10 @@ static void handle_request(conn_t *c)
          strcmp(p, "/api/v1/login") == 0 ||
          strcmp(p, "/api/v1/admin/unlock") == 0 ||
          strcmp(p, "/api/v1/admin/lock") == 0 ||
-         strcmp(p, "/api/v1/admin/password") == 0)) {
+         strcmp(p, "/api/v1/admin/password") == 0 ||
+         strcmp(p, "/api/v1/content-update/check") == 0 ||
+         strcmp(p, "/api/v1/content-update/apply") == 0 ||
+         strcmp(p, "/api/v1/content-update/revert") == 0)) {
         static const char ro_err[] = "{\"error\":\"read_only_demo\"}";
         respond(c, 403, CT_JSON, ro_err, sizeof ro_err - 1, NULL);
         return;
@@ -3608,6 +5306,25 @@ static void handle_request(conn_t *c)
         h_pin_check(c, body, blen);
         return;
     }
+    if (c->method == M_GET && strcmp(p, "/api/v1/content-update") == 0) {
+        h_content_update_get(c);
+        return;
+    }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/content-update/check") == 0) {
+        h_content_update_check(c);
+        return;
+    }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/content-update/apply") == 0) {
+        h_content_update_apply(c);
+        return;
+    }
+    if (c->method == M_POST &&
+        strcmp(p, "/api/v1/content-update/revert") == 0) {
+        h_content_update_revert(c);
+        return;
+    }
     if (strcmp(p, "/api/v1/fleet") == 0 || strcmp(p, "/api/v1/events") == 0 ||
         strcmp(p, "/api/v1/heartbeat") == 0 ||
         strcmp(p, "/api/v1/cmd") == 0 || strcmp(p, "/api/v1/login") == 0 ||
@@ -3617,7 +5334,11 @@ static void handle_request(conn_t *c)
         strcmp(p, "/api/v1/flights") == 0 ||
         strcmp(p, "/api/v1/rig/delete") == 0 ||
         strcmp(p, "/api/v1/rig/pin") == 0 ||
-        strcmp(p, "/api/v1/rig/pin/check") == 0) {
+        strcmp(p, "/api/v1/rig/pin/check") == 0 ||
+        strcmp(p, "/api/v1/content-update") == 0 ||
+        strcmp(p, "/api/v1/content-update/check") == 0 ||
+        strcmp(p, "/api/v1/content-update/apply") == 0 ||
+        strcmp(p, "/api/v1/content-update/revert") == 0) {
         respond(c, 405, CT_JSON, ERR405, strlen(ERR405), NULL);
         return;
     }
@@ -3761,6 +5482,27 @@ static void tick(void)
                          (unsigned long long)hs, w, on, st, off,
                          on + st + off);
         if (l > 0) sse_broadcast(frame, (size_t)l);
+    }
+
+    /* periodic content-update phone-home (first check after 2 min so
+     * short/offline test runs never block on outbound DNS/TLS) */
+    if (!H.cfg.no_update_check && H.next_update_check_ms &&
+        H.now_ms >= H.next_update_check_ms) {
+        H.next_update_check_ms = H.now_ms + 24ull * 3600ull * 1000ull;
+        content_manifest_t m;
+        char err[192] = "";
+        H.update_checked = true;
+        H.last_update_check_ms = H.now_ms;
+        if (content_fetch_manifest(&m, err, sizeof err)) {
+            H.pending = m;
+            H.pending_valid = true;
+            H.last_update_error[0] = '\0';
+        } else {
+            H.pending_valid = false;
+            memset(&H.pending, 0, sizeof H.pending);
+            snprintf(H.last_update_error, sizeof H.last_update_error,
+                     "%s", err);
+        }
     }
 
     /* idle-connection reap (slowloris hygiene) */
@@ -3923,6 +5665,15 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
     }
     if (H.offline_ms < H.stale_ms) H.offline_ms = H.stale_ms;
 
+    /* Content override loads before state so saved flight sheets using
+     * dynamically supplied coins validate against the active coin table. */
+    (void)sha256_buf_hex(fleet_web_ui, sizeof fleet_web_ui,
+                         H.builtin_ui_sha);
+    content_load_override();
+    if (H.cfg.content_dir[0])
+        printf("[FLEET] content: v%s (sha256 %.12s...)\n",
+               active_content_version(), active_content_sha());
+
     /* --state-file: load flights, pins and remembered rigs at startup */
     H.now_ms = mono_ms();
     if (H.cfg.state_file[0]) {
@@ -3954,6 +5705,13 @@ int fleet_hub_start(const fleet_hub_cfg_t *cfg)
     } else {
         printf("[FLEET] Admin unlock: enabled (configured password loaded from state)\n");
         fflush(stdout);
+    }
+
+    if (!H.cfg.no_update_check) {
+        if (!H.cfg.update_url[0])
+            snprintf(H.cfg.update_url, sizeof H.cfg.update_url, "%s",
+                     FLEET_DEFAULT_UPDATE_URL);
+        H.next_update_check_ms = mono_ms() + 120000ull;
     }
 
     /* TLS 1.3 context (Sprint 2); -2 = TLS setup failure, -1 = socket/bind */
@@ -4094,6 +5852,7 @@ void fleet_hub_shutdown(void)
         SSL_CTX_free(H.ssl_ctx);
         H.ssl_ctx = NULL;
     }
+    content_clear_override();
     OPENSSL_cleanse(H.admin_pw, sizeof H.admin_pw);
     OPENSSL_cleanse(H.admin_salt, sizeof H.admin_salt);
     OPENSSL_cleanse(H.admin_hash, sizeof H.admin_hash);

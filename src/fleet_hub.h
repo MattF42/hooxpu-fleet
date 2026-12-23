@@ -25,6 +25,7 @@
 #define FLEET_HIST_INTERVAL_MS   2000u
 #define FLEET_HUB_DEFAULT_STALE_MS   20000u
 #define FLEET_HUB_DEFAULT_OFFLINE_MS 60000u
+#define FLEET_DEFAULT_UPDATE_URL "https://htn-dl.foztor.net/fleet/content-manifest.json"
 
 typedef struct {
     char     bind_host[64]; /* default "127.0.0.1" */
@@ -57,6 +58,15 @@ typedef struct {
      * only. Loaded at fleet_hub_start(); saved atomically (tmp+rename) on
      * change. */
     char     state_file[256];
+    /* Content-update override directory (Phase 2): stores
+     * fleet_ui_override.html.gz + fleet_coins_override.json + content_meta.json.
+     * Empty = overrides disabled (compiled-in UI/coins only). */
+    char     content_dir[256];
+    char     update_url[512];    /* content-manifest.json URL (Phase 3) */
+    char     update_pubkey[256]; /* optional Ed25519 public key PEM */
+    char     update_ca_file[256];/* optional extra CA bundle (private CAs) */
+    bool     builtin_ui;         /* --builtin-ui: ignore saved override */
+    bool     no_update_check;    /* --no-update-check: no outbound fetch */
     bool standalone; /* process capability, never inferred from LAN priority */
     uint8_t local_id[FLEET_NODE_ID_LEN]; /* embedded worker */
 } fleet_hub_cfg_t;

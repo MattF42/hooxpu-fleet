@@ -54,6 +54,16 @@ static void usage(FILE *f)
         "                          none for RAM-only)\n"
         "  --reset-admin-password  clear stored admin password in --state-file\n"
         "                          (hub stopped; preserves flights/pins/rigs)\n"
+        "  --content-dir <dir>     content-update override directory (default:\n"
+        "                          same directory as --state-file)\n"
+        "  --builtin-ui            ignore any saved content override (serve the\n"
+        "                          compiled-in UI/coin table)\n"
+        "  --update-url <url>      content-manifest.json URL (default:\n"
+        "                          " FLEET_DEFAULT_UPDATE_URL ")\n"
+        "  --update-pubkey <pem>   require Ed25519 manifest signatures with this\n"
+        "                          public key\n"
+        "  --update-ca-file <pem>  extra CA bundle for HTTPS update fetches\n"
+        "  --no-update-check       disable all outbound content-update checks\n"
         "  --version               print version and exit\n"
         "  --help                  this text\n");
 }
@@ -100,6 +110,12 @@ int main(int argc, char **argv)
     bool web_plain_http = false;
     bool reset_admin_pw = false;
     const char *state_file = NULL;
+    const char *content_dir = NULL;
+    const char *update_url = NULL;
+    const char *update_pubkey = NULL;
+    const char *update_ca_file = NULL;
+    bool builtin_ui = false;
+    bool no_update_check = false;
 
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -189,6 +205,26 @@ int main(int argc, char **argv)
             if (!next) { usage(stderr); return 2; }
             state_file = next;
             ++i;
+        } else if (!strcmp(a, "--content-dir")) {
+            if (!next) { usage(stderr); return 2; }
+            content_dir = next;
+            ++i;
+        } else if (!strcmp(a, "--builtin-ui")) {
+            builtin_ui = true;
+        } else if (!strcmp(a, "--update-url")) {
+            if (!next) { usage(stderr); return 2; }
+            update_url = next;
+            ++i;
+        } else if (!strcmp(a, "--update-pubkey")) {
+            if (!next) { usage(stderr); return 2; }
+            update_pubkey = next;
+            ++i;
+        } else if (!strcmp(a, "--update-ca-file")) {
+            if (!next) { usage(stderr); return 2; }
+            update_ca_file = next;
+            ++i;
+        } else if (!strcmp(a, "--no-update-check")) {
+            no_update_check = true;
         } else {
             fprintf(stderr, "[FLEET] unknown option: %s\n", a);
             usage(stderr);
@@ -339,6 +375,59 @@ int main(int argc, char **argv)
             snprintf(cfg.state_file, sizeof cfg.state_file, "hooxpu-state.json");
         printf("[FLEET] state: %s (default; loaded at startup, saved "
                "atomically on change)\n", cfg.state_file);
+    }
+
+    /* --content-dir defaults next to --state-file; RAM-only state with no
+     * explicit --content-dir disables disk overrides too. */
+    if (content_dir && *content_dir) {
+        if (strlen(content_dir) >= sizeof cfg.content_dir) {
+            fprintf(stderr, "[FLEET] --content-dir path too long\n");
+            return 2;
+        }
+        snprintf(cfg.content_dir, sizeof cfg.content_dir, "%s", content_dir);
+    } else if (cfg.state_file[0]) {
+        const char *sl = strrchr(cfg.state_file, '/');
+        if (sl) {
+            size_t dl = (size_t)(sl - cfg.state_file);
+            if (dl == 0) dl = 1;
+            if (dl >= sizeof cfg.content_dir) {
+                fprintf(stderr, "[FLEET] derived content-dir path too long\n");
+                return 2;
+            }
+            memcpy(cfg.content_dir, cfg.state_file, dl);
+            cfg.content_dir[dl] = '\0';
+        } else {
+            snprintf(cfg.content_dir, sizeof cfg.content_dir, ".");
+        }
+    }
+    if (cfg.content_dir[0])
+        printf("[FLEET] content-dir: %s\n", cfg.content_dir);
+    if (builtin_ui)
+        printf("[FLEET] builtin-ui: ignoring saved content override\n");
+    cfg.builtin_ui = builtin_ui;
+    cfg.no_update_check = no_update_check;
+    if (update_url && *update_url) {
+        if (strlen(update_url) >= sizeof cfg.update_url) {
+            fprintf(stderr, "[FLEET] --update-url too long\n");
+            return 2;
+        }
+        snprintf(cfg.update_url, sizeof cfg.update_url, "%s", update_url);
+    }
+    if (update_pubkey && *update_pubkey) {
+        if (strlen(update_pubkey) >= sizeof cfg.update_pubkey) {
+            fprintf(stderr, "[FLEET] --update-pubkey path too long\n");
+            return 2;
+        }
+        snprintf(cfg.update_pubkey, sizeof cfg.update_pubkey, "%s",
+                 update_pubkey);
+    }
+    if (update_ca_file && *update_ca_file) {
+        if (strlen(update_ca_file) >= sizeof cfg.update_ca_file) {
+            fprintf(stderr, "[FLEET] --update-ca-file path too long\n");
+            return 2;
+        }
+        snprintf(cfg.update_ca_file, sizeof cfg.update_ca_file, "%s",
+                 update_ca_file);
     }
 
     if (worker_secret && *worker_secret) {
